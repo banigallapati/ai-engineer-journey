@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 .vscode/
+
+# rag_eval generated outputs (datasets, experiments, logs)
+rag_eval/evals/
