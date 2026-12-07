@@ -11,7 +11,11 @@ Week 9 app and reuses its collector, chunker, collection, hybrid +
 rerank retrieval, and generation (including the citation code-gate).
 Only the corpus changed: Step 0 replaced `ai-engineer-learning-schedule.md`
 in RAG_wk9/docs/ with the refreshed copy, so the collection is rebuilt
-by default (see --rebuild).
+by default (see --rebuild). Step 2 fix 1 (dedupe, Dec 6) lives in the
+Week 9 app and is picked up automatically: the ensemble is wrapped so
+the reranker sees distinct chunks. The top-3 is NOT deduped again
+(Dec 6, his call — deduping after the reranker could only shrink the
+generator's evidence).
 
 Judge setup (per the deep dive — the one reference written with an
 Anthropic judge):
@@ -74,6 +78,11 @@ Usage (run from RAG_wk10/):
   python week10_ragas_eval.py --rescore eval_samples.json --limit 1
                                               # smoke test: 1 question, 4 jobs, writes eval_smoke.csv
                                               # score saved samples with both judges
+  python week10_ragas_eval.py --no-rebuild --samples-out eval_dedupe_samples.json --scores-out eval_dedupe.csv --log-out eval_dedupe_log.txt
+                                              # Step 2 fix 1 (dedupe): re-run the pipeline + scoring
+                                              # with explicit outputs, so the baseline files are
+                                              # left alone; --no-rebuild because the corpus is
+                                              # unchanged since the baseline
 
 Outputs (in RAG_wk10/):
   eval_samples.json     — the 15 samples (question, contexts, answer, ground truth, gate, cost)
@@ -320,6 +329,9 @@ def run_pipeline_question(question, retriever, ensemble, gen_llm):
                    f"{d.metadata.get('title')}")
     log.append("")
 
+    # Dedupe happens BEFORE the reranker (the DedupRetriever wrapper),
+    # not on the top-3: deduping here could only shrink the generator's
+    # evidence. See week9_rag_app.run_question.
     docs = retriever.invoke(question)
     log.append(f"Stage 2 — reranked to top {len(docs)}:")
     for rank, d in enumerate(docs, start=1):

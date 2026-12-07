@@ -14,6 +14,14 @@ Pipeline, in order:
   4. Hybrid retrieval: dense (k=10) + BM25 (k=10), fused by
      EnsembleRetriever with reciprocal rank fusion, weights 0.6 / 0.4.
   5. Rerank: cross-encoder (ms-marco-MiniLM-L-6-v2), fetch ~20, keep top 3.
+     Dedupe (Week 10 Step 2 fix 1, Dec 6): exact-duplicate window chunks
+     are dropped before reranking — the ensemble fuses dense + BM25
+     without deduping, so one chunk can take two fused slots. Dedupe
+     lives ONLY before the reranker (Dec 6, his call): deduping the
+     top-3 could only shrink the generator's evidence, while deduping
+     the candidates lets the reranker fill all three slots with
+     distinct chunks. Different windows of the same section are NOT
+     collapsed; that is auto-merging's job (Step 2 fix 2).
   6. Generate: Claude, with the top-3 windows as context. Every factual
      claim cites the chunk it came from; if the chunks don't contain the
      answer, the model must say so instead of answering from memory.
@@ -63,12 +71,14 @@ from langchain_community.cross_encoders import HuggingFaceCrossEncoder
 from langchain_community.retrievers import BM25Retriever
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
+from langchain_core.retrievers import BaseRetriever
 
 import chromadb
 from sentence_transformers import SentenceTransformer
 
 # --- Settings (the measured Week 8 choices; change deliberately, not by accident) ---
-DOCS_DIR = Path("./docs")  # the same corpus as Weeks 7-8, refreshed
+DOCS_DIR = Path("docs")  # corpus lives in RAG_wk9/docs/ (keeps the
+# script itself and chroma_db out of the scanned folder)
 CHROMA_DIR = "./chroma_db"
 COLLECTION_NAME = "notes_window_mpnet_wk9"
 MODEL_NAME = "all-mpnet-base-v2"  # embeddings for the dense side
@@ -273,11 +283,67 @@ def build_collection(model, chunks, rebuild=False):
     return collection, client
 
 
+# --- Dedupe (Week 10 Step 2 fix 1, Dec 6) ---
+# The EnsembleRetriever fuses the dense top-10 and the BM25 top-10 by
+# reciprocal rank fusion and does NOT dedupe across its sub-retrievers:
+# the same window chunk can occupy two fused slots (Week 9: the
+# week5_react_starter module docstring twice in Q1's hybrid top-10,
+# the routing module four times in Q6's). The reranker then spends
+# candidates on copies, and the top-3 can hold the same chunk twice
+# (Q11's Phase 2 took two of three slots).
+def chunk_key(doc):
+    """Stable identity of one window chunk: (source file, section, text).
+
+    The chunk id itself cannot be the key: the dense side does not carry
+    it in its metadata (Chroma stores only title/source/strategy/
+    window_text), while the BM25 side does — so an id-based key would
+    never match a dense copy against a BM25 copy. The (source, title,
+    text) triple is the chunk's identity in practice: two windows of
+    one section have different text, and the same window from both
+    sides has identical text. (Two windows with identical text would
+    also collapse — but they carry the same words, so nothing is lost.)
+    """
+    md = doc.metadata or {}
+    return (md.get("source", ""), md.get("title", ""), doc.page_content)
+
+
+def dedupe_docs(docs):
+    """Drop exact-duplicate chunks, keeping the first (best-ranked) copy."""
+    seen = set()
+    out = []
+    for d in docs:
+        key = chunk_key(d)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(d)
+    return out
+
+
+class DedupRetriever(BaseRetriever):
+    """Wrap a retriever and drop duplicate chunks from its results, so
+    the next stage (here, the cross-encoder reranker) sees distinct
+    chunks and no fused slot is wasted on a copy. The wrapped retriever
+    is a field, the same pattern ContextualCompressionRetriever uses
+    for its base_retriever."""
+
+    retriever: BaseRetriever
+
+    def _get_relevant_documents(self, query, *, run_manager=None):
+        return dedupe_docs(self.retriever.invoke(query))
+
+    async def _aget_relevant_documents(self, query, *, run_manager=None):
+        return self._get_relevant_documents(query, run_manager=run_manager)
+
+
 # --- Retrieval: hybrid (dense + BM25) -> cross-encoder rerank ---
 def build_pipeline(model, chunks, client, weights):
     """Dense + BM25 fused by RRF, reranked by a cross-encoder. Returns the
     compression retriever (invoke it with the question) and the ensemble
-    retriever (invoke it separately to see the pre-rerank ranking)."""
+    retriever (invoke it separately to see the pre-rerank ranking).
+    The compression retriever sits on a DedupRetriever wrapper, so the
+    reranker sees the ensemble's candidates with exact duplicates
+    removed; the raw ensemble is still returned for Stage 1 logging."""
     embeddings = SentenceTransformerEmbeddings(model)
     vectorstore = Chroma(
         client=client,
@@ -299,11 +365,15 @@ def build_pipeline(model, chunks, client, weights):
     ensemble = EnsembleRetriever(retrievers=[dense_retriever, bm25_retriever],
                                  weights=weights)
 
+    # Dedupe (Step 2 fix 1): the ensemble fuses dense + BM25 without
+    # deduping, so the reranker must not see the same chunk twice.
+    deduped_ensemble = DedupRetriever(retriever=ensemble)
+
     cross_encoder = HuggingFaceCrossEncoder(model_name=RERANKER_MODEL)
     reranker = CrossEncoderReranker(model=cross_encoder, top_n=RERANK_TOP_N)
     compression_retriever = ContextualCompressionRetriever(
         base_compressor=reranker,
-        base_retriever=ensemble,
+        base_retriever=deduped_ensemble,
     )
     return compression_retriever, ensemble
 
@@ -408,7 +478,11 @@ def run_question(question, retriever, ensemble, llm, show_retrieval, log_path):
                      f"{d.metadata.get('title')}")
     lines.append("")
 
-    # Stage 2: the same candidates, reranked.
+    # Stage 2: the same candidates, reranked. Dedupe happens BEFORE the
+    # reranker (the DedupRetriever wrapper in build_pipeline), not here:
+    # deduping the top-3 could only shrink the generator's evidence
+    # (3 -> 2 or 1), while deduping the candidates lets the reranker
+    # fill all three slots with distinct chunks.
     docs = retriever.invoke(question)
     lines.append(f"Stage 2 — reranked to top {len(docs)}:")
     for rank, d in enumerate(docs, start=1):
