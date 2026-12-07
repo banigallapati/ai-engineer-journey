@@ -22,7 +22,10 @@ window text instead of the 2-sentence chunk. The abstention
 calibration fix (Dec 6, his call) is a prompt change in the same
 file (GENERATION_PROMPT): answer only from passages that actually
 state the asked-for fact, and a one-line description counts as an
-answer — picked up here automatically too.
+answer — picked up here automatically too. The question-restating
+filter (Dec 6, his call) is also in the Week 9 app (collect_docs
+excludes test-questions sections from the corpus); it changes the
+corpus, so the re-run must rebuild the collection (--rebuild).
 
 Judge setup (per the deep dive — the one reference written with an
 Anthropic judge):
@@ -98,6 +101,11 @@ Usage (run from RAG_wk10/):
                                               # Step 2 fix 3 (abstention calibration): re-run the
                                               # pipeline + scoring with explicit outputs, so the
                                               # baseline, dedupe and window files are left alone
+  python week10_ragas_eval.py --rebuild --samples-out eval_filter_samples.json --scores-out eval_filter.csv --log-out eval_filter_log.txt
+                                              # Step 2 fix 4 (question-restating filter): the corpus
+                                              # changes (test-questions sections excluded), so the
+                                              # collection must be rebuilt — use --rebuild, not
+                                              # --no-rebuild, with explicit outputs
 
 Outputs (in RAG_wk10/):
   eval_samples.json     — the 15 samples (question, contexts, answer, ground truth, gate, cost)

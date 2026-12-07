@@ -8,6 +8,10 @@ Pipeline, in order:
      docstrings), collected by the same collector. Copy them into this
      folder (RAG_wk9/) and replace `ai-engineer-learning-schedule.md`
      with the refreshed copy. Do not put spec .md files in this folder.
+     Test-questions sections are excluded from the corpus (Week 10
+     Step 2 fix 4, Dec 6): they restate the practice questions and
+     confuse the reranker. The .py test_* docstrings are real sources
+     and stay.
   2. Chunking: sentence-window, reused from Week 8 — 2 sentences embedded
      per chunk, each carrying its +/-2-sentence window for the generator.
   3. Dense retrieval: Chroma + mpnet, cosine, embeddings passed explicitly.
@@ -123,11 +127,18 @@ QUESTIONS = [
 
 # --- Corpus collection (unchanged from Week 7 / Week 8) ---
 EXCLUDE_DIRS = {".git", "__pycache__", "chroma_db", ".venv", "venv", "node_modules"}
+# Week 10 Step 2 fix 4 (Dec 6): sections that list the practice test
+# questions restate the questions and confuse the reranker — the Week 7
+# "Test queries" chunk hit rerank #1 on Q1-Q4 in every run. Keep them
+# out of the corpus. Title-prefix match, .md sections only: the .py
+# test_* docstrings (test_routes, test_tools) are real sources and stay.
+EXCLUDE_SECTION_TITLES = ("test questions", "test queries")
 
 
 def collect_docs(docs_dir: Path):
     """Heading sections + starter docstrings. Returns [{id, title, text, source}]."""
     docs = []
+    excluded = []
     md_files = sorted(
         p for p in docs_dir.rglob("*.md")
         if not any(part in EXCLUDE_DIRS for part in p.parts)
@@ -149,12 +160,18 @@ def collect_docs(docs_dir: Path):
         for i, (title, body) in enumerate(sections):
             if len(body) < 50:  # tiny section: skip, don't pad the corpus with stubs
                 continue
+            if title.lower().startswith(EXCLUDE_SECTION_TITLES):
+                excluded.append(f"{path.name}: {title}")
+                continue
             docs.append({
                 "id": f"{path}::{i}::{title[:40]}",
                 "title": title,
                 "text": f"{title}\n{body}",
                 "source": str(path),
             })
+    if excluded:
+        print(f"Excluded {len(excluded)} test-questions section(s) from the corpus: "
+              f"{'; '.join(excluded)}")
     py_files = sorted(
         p for p in docs_dir.rglob("*.py")
         if not any(part in EXCLUDE_DIRS for part in p.parts)
