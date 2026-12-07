@@ -18,7 +18,11 @@ the reranker sees distinct chunks. The top-3 is NOT deduped again
 generator's evidence). The rerank-on-window fix (Dec 6, his call)
 also lives in the Week 9 app (WindowReranker in build_pipeline) and
 is picked up the same way: the reranker scores each candidate's
-window text instead of the 2-sentence chunk.
+window text instead of the 2-sentence chunk. The abstention
+calibration fix (Dec 6, his call) is a prompt change in the same
+file (GENERATION_PROMPT): answer only from passages that actually
+state the asked-for fact, and a one-line description counts as an
+answer — picked up here automatically too.
 
 Judge setup (per the deep dive — the one reference written with an
 Anthropic judge):
@@ -90,6 +94,10 @@ Usage (run from RAG_wk10/):
                                               # Step 2 fix (rerank on window text): re-run the pipeline
                                               # + scoring with explicit outputs, so the baseline and
                                               # dedupe files are left alone
+  python week10_ragas_eval.py --no-rebuild --samples-out eval_calib_samples.json --scores-out eval_calib.csv --log-out eval_calib_log.txt
+                                              # Step 2 fix 3 (abstention calibration): re-run the
+                                              # pipeline + scoring with explicit outputs, so the
+                                              # baseline, dedupe and window files are left alone
 
 Outputs (in RAG_wk10/):
   eval_samples.json     — the 15 samples (question, contexts, answer, ground truth, gate, cost)

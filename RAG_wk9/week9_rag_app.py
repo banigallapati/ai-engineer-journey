@@ -30,6 +30,11 @@ Pipeline, in order:
   6. Generate: Claude, with the top-3 windows as context. Every factual
      claim cites the chunk it came from; if the chunks don't contain the
      answer, the model must say so instead of answering from memory.
+     Abstention calibration (Week 10 Step 2 fix 3, Dec 6): answer ONLY
+     from passages that actually state the asked-for fact — a passage
+     that merely mentions a keyword does not count — and a one-line
+     description counts as an answer (Q4's module docstring lists each
+     tool in one line; that IS the answer, not too-thin evidence).
 
 Usage:
   python week9_rag_app.py --question 3
@@ -459,9 +464,16 @@ GENERATION_PROMPT = """Answer the question using ONLY the retrieved passages bel
 Each passage is labeled with its source file and section.
 
 Rules:
+- Answer ONLY from passages that actually state the fact the question
+  asks for. A passage that merely mentions a keyword from the question
+  without stating the answer does not count — ignore it, and do not
+  build an answer out of tangential mentions.
+- A short statement counts as an answer: a one-line description of
+  each item is enough when the question asks what something is or
+  what it does. Do not hold out for a long explanation.
 - Every factual claim must cite the passage it came from, in the form \
 [source: <file>, <section>]. A claim without a citation is a failure.
-- If the passages do not contain the answer, reply with exactly: \
+- If no passage states the answer, reply with exactly: \
 "Not in the docs." Do not answer from memory, and do not guess.
 - Keep the answer short: the cited facts, nothing extra.
 
