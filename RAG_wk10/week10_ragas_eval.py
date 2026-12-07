@@ -15,7 +15,10 @@ by default (see --rebuild). Step 2 fix 1 (dedupe, Dec 6) lives in the
 Week 9 app and is picked up automatically: the ensemble is wrapped so
 the reranker sees distinct chunks. The top-3 is NOT deduped again
 (Dec 6, his call — deduping after the reranker could only shrink the
-generator's evidence).
+generator's evidence). The rerank-on-window fix (Dec 6, his call)
+also lives in the Week 9 app (WindowReranker in build_pipeline) and
+is picked up the same way: the reranker scores each candidate's
+window text instead of the 2-sentence chunk.
 
 Judge setup (per the deep dive — the one reference written with an
 Anthropic judge):
@@ -83,6 +86,10 @@ Usage (run from RAG_wk10/):
                                               # with explicit outputs, so the baseline files are
                                               # left alone; --no-rebuild because the corpus is
                                               # unchanged since the baseline
+  python week10_ragas_eval.py --no-rebuild --samples-out eval_window_samples.json --scores-out eval_window.csv --log-out eval_window_log.txt
+                                              # Step 2 fix (rerank on window text): re-run the pipeline
+                                              # + scoring with explicit outputs, so the baseline and
+                                              # dedupe files are left alone
 
 Outputs (in RAG_wk10/):
   eval_samples.json     — the 15 samples (question, contexts, answer, ground truth, gate, cost)
@@ -331,9 +338,10 @@ def run_pipeline_question(question, retriever, ensemble, gen_llm):
 
     # Dedupe happens BEFORE the reranker (the DedupRetriever wrapper),
     # not on the top-3: deduping here could only shrink the generator's
-    # evidence. See week9_rag_app.run_question.
+    # evidence. See week9_rag_app.run_question. The reranker scores the
+    # window text (WindowReranker in build_pipeline), not the chunk.
     docs = retriever.invoke(question)
-    log.append(f"Stage 2 — reranked to top {len(docs)}:")
+    log.append(f"Stage 2 — reranked to top {len(docs)} (scored on window text):")
     for rank, d in enumerate(docs, start=1):
         log.append(f"  {rank}. [{d.metadata.get('source')}] "
                    f"{d.metadata.get('title')}")

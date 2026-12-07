@@ -22,6 +22,11 @@ Pipeline, in order:
      the candidates lets the reranker fill all three slots with
      distinct chunks. Different windows of the same section are NOT
      collapsed; that is auto-merging's job (Step 2 fix 2).
+     Rerank on the window text (Week 10 Step 2 fix, Dec 6): the reranker
+     scores the 6-sentence window the generator sees, not the 2-sentence
+     chunk — the Q6 diagnostic showed the reranker passing over a window
+     whose thin text didn't look like an answer while its window held
+     the verdict.
   6. Generate: Claude, with the top-3 windows as context. Every factual
      claim cites the chunk it came from; if the chunks don't contain the
      answer, the model must say so instead of answering from memory.
@@ -70,6 +75,7 @@ from langchain_chroma import Chroma
 from langchain_community.cross_encoders import HuggingFaceCrossEncoder
 from langchain_community.retrievers import BM25Retriever
 from langchain_core.documents import Document
+from langchain_core.documents.compressor import BaseDocumentCompressor
 from langchain_core.embeddings import Embeddings
 from langchain_core.retrievers import BaseRetriever
 
@@ -336,6 +342,70 @@ class DedupRetriever(BaseRetriever):
         return self._get_relevant_documents(query, run_manager=run_manager)
 
 
+# --- Rerank on the window text (Week 10 Step 2 fix, Dec 6) ---
+# The Q6 diagnostic showed the reranker scoring the 2-sentence chunk
+# while the generator sees the 6-sentence window: the rank-12 Phase 1
+# window's thin text didn't look like an answer, so code stayed in the
+# top-3, even though its window contains the verdict. This wrapper
+# scores the window the generator actually sees — ~100-150 tokens,
+# well inside the cross-encoder's 512-token limit (unlike parent
+# sections: Phase 1 is ~1,108 tokens, so literal auto-merging would
+# overflow it; see the Week 10 spec's token-limit check).
+class WindowReranker(BaseDocumentCompressor):
+    """Wrap a reranker so it scores each candidate's window text.
+
+    Returns the ORIGINAL chunk documents (not the window copies), so
+    the pipeline's contract is unchanged: expansion to windows still
+    happens in expand_to_windows at generation time. A doc with no
+    window_text falls back to its own text."""
+
+    reranker: BaseDocumentCompressor
+
+    def _window_docs(self, documents):
+        """(original, window-copy) pairs, in input order. Metadata is
+        copied, so the inner reranker cannot mutate the originals
+        through a shared dict."""
+        pairs = []
+        for d in documents:
+            md = dict(d.metadata or {})
+            window = md.get("window_text") or d.page_content
+            pairs.append((d, Document(page_content=window, metadata=md)))
+        return pairs
+
+    def _map_back(self, pairs, ranked):
+        """Map reranked window-docs back to their originals. Match by
+        object identity first; fall back to (text, source, title) in
+        case the inner reranker returns copies; keep an unmatched doc
+        as-is rather than dropping it."""
+        by_id = {id(w): orig for orig, w in pairs}
+        by_key = {
+            (w.page_content, (w.metadata or {}).get("source", ""),
+             (w.metadata or {}).get("title", "")): orig
+            for orig, w in pairs
+        }
+        out = []
+        for w in ranked:
+            orig = by_id.get(id(w))
+            if orig is None:
+                orig = by_key.get((w.page_content,
+                                   (w.metadata or {}).get("source", ""),
+                                   (w.metadata or {}).get("title", "")))
+            out.append(orig if orig is not None else w)
+        return out
+
+    def compress_documents(self, documents, query, callbacks=None):
+        pairs = self._window_docs(documents)
+        ranked = self.reranker.compress_documents(
+            [w for _, w in pairs], query, callbacks=callbacks)
+        return self._map_back(pairs, ranked)
+
+    async def acompress_documents(self, documents, query, callbacks=None):
+        pairs = self._window_docs(documents)
+        ranked = await self.reranker.acompress_documents(
+            [w for _, w in pairs], query, callbacks=callbacks)
+        return self._map_back(pairs, ranked)
+
+
 # --- Retrieval: hybrid (dense + BM25) -> cross-encoder rerank ---
 def build_pipeline(model, chunks, client, weights):
     """Dense + BM25 fused by RRF, reranked by a cross-encoder. Returns the
@@ -343,7 +413,10 @@ def build_pipeline(model, chunks, client, weights):
     retriever (invoke it separately to see the pre-rerank ranking).
     The compression retriever sits on a DedupRetriever wrapper, so the
     reranker sees the ensemble's candidates with exact duplicates
-    removed; the raw ensemble is still returned for Stage 1 logging."""
+    removed; the raw ensemble is still returned for Stage 1 logging.
+    The reranker is wrapped in a WindowReranker, so it scores each
+    candidate's window text — what the generator sees — instead of
+    the 2-sentence chunk."""
     embeddings = SentenceTransformerEmbeddings(model)
     vectorstore = Chroma(
         client=client,
@@ -371,8 +444,11 @@ def build_pipeline(model, chunks, client, weights):
 
     cross_encoder = HuggingFaceCrossEncoder(model_name=RERANKER_MODEL)
     reranker = CrossEncoderReranker(model=cross_encoder, top_n=RERANK_TOP_N)
+    # Rerank on the window text (Step 2 fix, Dec 6): the reranker scores
+    # what the generator sees, not the 2-sentence chunk.
+    window_reranker = WindowReranker(reranker=reranker)
     compression_retriever = ContextualCompressionRetriever(
-        base_compressor=reranker,
+        base_compressor=window_reranker,
         base_retriever=deduped_ensemble,
     )
     return compression_retriever, ensemble
@@ -478,13 +554,10 @@ def run_question(question, retriever, ensemble, llm, show_retrieval, log_path):
                      f"{d.metadata.get('title')}")
     lines.append("")
 
-    # Stage 2: the same candidates, reranked. Dedupe happens BEFORE the
-    # reranker (the DedupRetriever wrapper in build_pipeline), not here:
-    # deduping the top-3 could only shrink the generator's evidence
-    # (3 -> 2 or 1), while deduping the candidates lets the reranker
-    # fill all three slots with distinct chunks.
+    # Stage 2: the same candidates, reranked (scored on window text —
+    # what the generator sees — not the 2-sentence chunk).
     docs = retriever.invoke(question)
-    lines.append(f"Stage 2 — reranked to top {len(docs)}:")
+    lines.append(f"Stage 2 — reranked to top {len(docs)} (scored on window text):")
     for rank, d in enumerate(docs, start=1):
         lines.append(f"  {rank}. [{d.metadata.get('source')}] "
                      f"{d.metadata.get('title')}")
