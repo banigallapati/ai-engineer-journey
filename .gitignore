@@ -5,3 +5,8 @@ __pycache__/
 
 # rag_eval generated outputs (datasets, experiments, logs)
 rag_eval/evals/
+
+# RAG_wk10 eval outputs
+RAG_wk10/*.txt
+RAG_wk10/*.csv
+RAG_wk10/*.json
