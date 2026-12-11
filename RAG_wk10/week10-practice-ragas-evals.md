@@ -1,10 +1,13 @@
 # Week 10 Head Start — RAGAS Evals
 
-**Status:** Week 9 COMPLETE Nov 26, 2026 (7/11 correct; hybrid +
-cross-encoder rerank + generation, ~$0.047). Week 10 officially
-Dec 21–27, 2026 — LIGHT WEEK, Cancun trip. Keep it light; you're
-on vacation. Target: the eval suite + one-page report done by Dec 27.
-The fixes are pick-up-as-you-go, not a second full week.
+**Status:** Week 10 COMPLETE Dec 10, 2026 (done early — officially
+Dec 21–27, LIGHT WEEK, Cancun trip; marked done Dec 10, his call).
+Seven scored runs: baseline + six Step 2 fixes, hand verdict 11/15
+through merging, 9/15 with the framework splitters. Eval report:
+RAG_wk10/eval_report.md. Closing note drafted from the numbers
+Dec 10 — edit as you like. Unanswered items carried to Week 11:
+embedding-based chunk boundaries, citation-gate fix, Q6/Q9
+reranker-preference, merging tradeoff.
 
 **Why this week matters:** Week 9 judged the pipeline by hand — the
 RAG triad as a checklist, ranks by eye. That doesn't scale, and it
@@ -655,22 +658,41 @@ final (0.494) — the spec's context-precision prediction was wrong.
       calibration, question-restating filter.
 - [x] One-page eval report written (`RAG_wk10/eval_report.md`) —
       done Dec 6, 2026: aggregate scores, lowest metric and why,
-      per-question table, judge caveat
-- [ ] A short note, in your own words, on what the scores said —
+      per-question table, judge caveat. Framework run added
+      Dec 10 (seven runs, hand 9/15, recall the lowest metric).
+- [x] A short note, in your own words, on what the scores said —
       which metric was lowest, whether the fixes moved it, and
-      whether you trust the judge
+      whether you trust the judge — drafted from the numbers
+      Dec 10 (his call to mark the week done; edit as you like):
+      "Answer relevancy was the lowest metric — 0.442 at baseline,
+      0.494 after the fixes. The fixes moved the numbers more than
+      the verdict: the filter lifted precision from 0.550 to 0.767,
+      and merging lifted faithfulness from 0.692 to 0.817, but the
+      hand verdict stayed 11/15 through all of them — merging fixed
+      Q4 and Q10 and broke Q5 and Q15, and the framework splitters
+      dropped it to 9/15. I don't fully trust the judge: it wobbles
+      about ±0.05 on identical samples, it's the same model as the
+      generator, and it scores abstentions badly. The hand read is
+      the authority; the judge is supporting evidence."
 
 Standing rule (Nov 26): before marking this week done, ask him
 whether he wants to do the stretch items — the Step 2 fixes not
 yet done. If he asks to carry over, carry them into the Week 11
 spec. Never drop a stretch item silently; every topic and challenge
-gets done or explicitly carried forward.
+gets done or explicitly carried forward. Dec 10, his call: mark
+Week 10 done; the unanswered items carry to Week 11 —
+embedding-based chunk boundaries, citation-gate fix (basename +
+title), Q6/Q9 reranker-preference (discourse-role signal), and
+the merging tradeoff. Nothing dropped.
 
 ## What to tell Sunday's check-in (Dec 27, 8pm)
 
-The four scores, which metric was lowest and why, whether dedupe
-and auto-merging moved them, and whether you trust the judge —
-plus the Week 11 carryover in one line.
+Week 10 closed early Dec 10 (his call) — the four scores, lowest
+metric, whether the fixes moved it, and whether he trusts the
+judge are in the closing note above and in RAG_wk10/eval_report.md.
+The Dec 27 check-in is a confirm-the-carryover check: Week 11
+picks up embedding-based chunk boundaries, the citation-gate fix,
+and the Q6/Q9 reranker-preference question.
 
 ## Timing note
 
