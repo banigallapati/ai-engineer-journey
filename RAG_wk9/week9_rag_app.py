@@ -14,6 +14,13 @@ Pipeline, in order:
      and stay.
   2. Chunking: sentence-window, reused from Week 8 — 2 sentences embedded
      per chunk, each carrying its +/-2-sentence window for the generator.
+     Framework splitters (Week 10 Step 2 fix 6, Dec 10): --framework
+     cuts the same corpus with LangChain's MarkdownHeaderTextSplitter
+     + LlamaIndex's SentenceWindowNodeParser instead — 1 sentence per
+     node, +/-3-sentence window, ~2x as many units — into a
+     separate collection (notes_window_mpnet_fw), for a head-to-head
+     comparison. The .py docstring harvest has no framework equivalent
+     and stays custom in both paths.
   3. Dense retrieval: Chroma + mpnet, cosine, embeddings passed explicitly.
   4. Hybrid retrieval: dense (k=10) + BM25 (k=10), fused by
      EnsembleRetriever with reciprocal rank fusion, weights 0.6 / 0.4.
@@ -31,6 +38,13 @@ Pipeline, in order:
      chunk — the Q6 diagnostic showed the reranker passing over a window
      whose thin text didn't look like an answer while its window held
      the verdict.
+     Capped auto-merging (Week 10 Step 2 fix 2, Dec 6): each candidate
+     is expanded toward its parent section (max ~400 tokens) before
+     reranking, so the reranker scores — and the generator sees — a
+     passage that can contain the answer the 2-sentence chunk missed
+     (Q4's tool list, Q10's Week 7 verdict). Literal parent sections
+     are too long for the cross-encoder (Phase 1 ~1,108 tokens,
+     Phase 2 ~2,090 vs a ~495-token budget).
   6. Generate: Claude, with the top-3 windows as context. Every factual
      claim cites the chunk it came from; if the chunks don't contain the
      answer, the model must say so instead of answering from memory.
@@ -45,11 +59,15 @@ Usage:
   python week9_rag_app.py --question 11 --show-retrieval
   python week9_rag_app.py --list
   python week9_rag_app.py --question 1 --rebuild   # rebuild the Chroma collection
+  python week9_rag_app.py --question 1 --framework --rebuild  # framework splitters (Step 2 fix 6)
 
 Install (fresh environment only):
   pip install langchain langchain-anthropic langchain-community \\
       langchain-chroma langchain-huggingface sentence-transformers \\
       rank-bm25 chromadb python-dotenv
+  # Framework splitters only (Step 2 fix 6):
+  pip install llama-index-core langchain-text-splitters
+  python -c "import nltk; nltk.download('punkt_tab'); nltk.download('stopwords')"
   ANTHROPIC_API_KEY goes in .env (or the environment) — never in code.
 
 Notes on imports: LangChain 1.x moved the classic retrievers under
@@ -96,6 +114,7 @@ DOCS_DIR = Path("docs")  # corpus lives in RAG_wk9/docs/ (keeps the
 # script itself and chroma_db out of the scanned folder)
 CHROMA_DIR = "./chroma_db"
 COLLECTION_NAME = "notes_window_mpnet_wk9"
+COLLECTION_NAME_FW = "notes_window_mpnet_fw"  # framework splitters (Week 10 Step 2 fix 6): a separate collection so the two chunkings never mix
 MODEL_NAME = "all-mpnet-base-v2"  # embeddings for the dense side
 EXPECTED_DIM = 768
 RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
@@ -135,6 +154,41 @@ EXCLUDE_DIRS = {".git", "__pycache__", "chroma_db", ".venv", "venv", "node_modul
 EXCLUDE_SECTION_TITLES = ("test questions", "test queries")
 
 
+def _py_docs(docs_dir: Path):
+    """Starter docstrings (module + function/class) — no framework
+    equivalent exists, so both the hand-rolled and framework
+    collectors use this. Returns [{id, title, text, source}]."""
+    docs = []
+    py_files = sorted(
+        p for p in docs_dir.rglob("*.py")
+        if not any(part in EXCLUDE_DIRS for part in p.parts)
+    )
+    for path in py_files:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            continue
+        found = []
+        module_doc = ast.get_docstring(tree)
+        if module_doc:
+            found.append((f"{path.stem} (module)", module_doc))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                doc = ast.get_docstring(node)
+                if doc:
+                    found.append((f"{path.stem}::{node.name}", doc))
+        for i, (title, body) in enumerate(found):
+            if len(body) < 50:
+                continue
+            docs.append({
+                "id": f"{path}::py{i}::{title[:40]}",
+                "title": title,
+                "text": f"{title}\n{body}",
+                "source": str(path),
+            })
+    return docs
+
+
 def collect_docs(docs_dir: Path):
     """Heading sections + starter docstrings. Returns [{id, title, text, source}]."""
     docs = []
@@ -172,34 +226,111 @@ def collect_docs(docs_dir: Path):
     if excluded:
         print(f"Excluded {len(excluded)} test-questions section(s) from the corpus: "
               f"{'; '.join(excluded)}")
-    py_files = sorted(
-        p for p in docs_dir.rglob("*.py")
+    docs.extend(_py_docs(docs_dir))
+    return docs
+
+
+# --- Framework splitters (Week 10 Step 2 fix 6, Dec 10) ---
+# The same corpus cut with the standard tools instead of the
+# hand-rolled collector/chunker, for a head-to-head comparison:
+# heading split -> LangChain MarkdownHeaderTextSplitter; sentence
+# windows -> LlamaIndex SentenceWindowNodeParser. Verified Dec 10
+# against the real libraries: the framework cuts 1 sentence per
+# node (vs our 2) with a +/-3-sentence window (vs our +/-2), so a
+# prose section yields ~2x as many retrieval units with a
+# comparable window size (mean ~771 chars vs ~715). The .py
+# docstring harvest has no framework equivalent and stays custom
+# (shared _py_docs above). The framework path produces the SAME
+# chunk-dict shape as the hand-rolled one, so build_collection /
+# build_pipeline / run_question work unchanged; only the collection
+# name differs (COLLECTION_NAME_FW). Install: pip install
+# llama-index-core langchain-text-splitters, then download the NLTK
+# data the sentence parser needs (it auto-downloads on first use,
+# but say it explicitly): python -c "import nltk;
+# nltk.download('punkt_tab'); nltk.download('stopwords')".
+FW_WINDOW_SIZE = 3  # sentences on each side of the node (framework default)
+FW_MAX_CHUNK_CHARS = 450  # same hard-split as the hand-rolled chunker
+
+
+def collect_docs_fw(docs_dir: Path):
+    """Framework heading split for .md + the shared .py harvest.
+    Returns [{id, title, text, source}] in the same shape as
+    collect_docs, so the rest of the pipeline is unchanged.
+    Differences from the hand-rolled collector (verified Dec 10):
+    the splitter keeps the header hierarchy in metadata and strips
+    headers from the content (the title is prepended back); content
+    before the first ## heading becomes an H1-only doc and is
+    skipped, matching the hand-rolled rule that only ## / ### open
+    a section."""
+    from langchain_text_splitters import MarkdownHeaderTextSplitter
+    splitter = MarkdownHeaderTextSplitter(headers_to_split_on=[
+        ("#", "Header 1"), ("##", "Header 2"), ("###", "Header 3")])
+    docs = []
+    excluded = []
+    md_files = sorted(
+        p for p in docs_dir.rglob("*.md")
         if not any(part in EXCLUDE_DIRS for part in p.parts)
     )
-    for path in py_files:
-        try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="ignore"))
-        except SyntaxError:
-            continue
-        found = []
-        module_doc = ast.get_docstring(tree)
-        if module_doc:
-            found.append((f"{path.stem} (module)", module_doc))
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-                doc = ast.get_docstring(node)
-                if doc:
-                    found.append((f"{path.stem}::{node.name}", doc))
-        for i, (title, body) in enumerate(found):
+    for path in md_files:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for i, split in enumerate(splitter.split_text(text)):
+            title = split.metadata.get("Header 3") or split.metadata.get("Header 2")
+            if title is None:
+                continue  # H1-only intro: the hand-rolled collector skips it too
+            body = split.page_content.strip()
             if len(body) < 50:
                 continue
+            if title.lower().startswith(EXCLUDE_SECTION_TITLES):
+                excluded.append(f"{path.name}: {title}")
+                continue
             docs.append({
-                "id": f"{path}::py{i}::{title[:40]}",
+                "id": f"{path}::{i}::{title[:40]}",
                 "title": title,
                 "text": f"{title}\n{body}",
                 "source": str(path),
             })
+    if excluded:
+        print(f"Excluded {len(excluded)} test-questions section(s) from the corpus: "
+              f"{'; '.join(excluded)}")
+    docs.extend(_py_docs(docs_dir))
     return docs
+
+
+def framework_window_chunks(doc, window_size=FW_WINDOW_SIZE):
+    """Sentence-window chunks via LlamaIndex's SentenceWindowNodeParser.
+    1 sentence per node (vs 2 in the hand-rolled chunker), window of
+    +/-window_size sentences in metadata. Returns chunk dicts in the
+    same shape as sentence_window_chunks, so the pipeline is
+    unchanged. Node texts over FW_MAX_CHUNK_CHARS are hard-split the
+    same way the hand-rolled chunker splits long sentences, so no
+    chunk can trip the token gate. Imports are lazy: the app works
+    without llama-index installed unless this is called."""
+    from llama_index.core import Document as LIDocument
+    from llama_index.core.node_parser import SentenceWindowNodeParser
+    parser = SentenceWindowNodeParser.from_defaults(
+        window_size=window_size,
+        window_metadata_key="window",
+        original_text_metadata_key="original_sentence",
+    )
+    li_doc = LIDocument(text=doc["text"],
+                        metadata={"source": doc["source"], "title": doc["title"]})
+    chunks = []
+    for j, node in enumerate(parser.get_nodes_from_documents([li_doc])):
+        window_text = node.metadata.get("window", node.text)
+        text = node.text
+        parts = [text[i:i + FW_MAX_CHUNK_CHARS]
+                 for i in range(0, len(text), FW_MAX_CHUNK_CHARS)] or [text]
+        for k, part in enumerate(parts):
+            chunks.append({
+                "id": f"{doc['id']}::fw{j}" + (f".{k}" if len(parts) > 1 else ""),
+                "title": doc["title"],
+                "text": part,
+                "source": doc["source"],
+                "strategy": "window-fw",
+                "parent": doc["id"],
+                "window_text": window_text,
+            })
+    return chunks
 
 
 # --- Sentence-window chunking (unchanged from Week 8) ---
@@ -268,34 +399,36 @@ def token_count(model, text):
     return len(model.tokenizer(text, add_special_tokens=True)["input_ids"])
 
 
-def build_collection(model, chunks, rebuild=False):
-    """Embed the window chunks into their own collection, with the code-gate."""
+def build_collection(model, chunks, rebuild=False, collection_name=COLLECTION_NAME):
+    """Embed the window chunks into their own collection, with the code-gate.
+    `collection_name` is COLLECTION_NAME_FW for the framework-splitter
+    run, so the two chunkings never mix in one collection."""
     max_len = model.max_seq_length  # 384 for mpnet — read from the model, not assumed
     for c in chunks:
         n_tokens = token_count(model, c["text"])
         assert n_tokens <= max_len, (
-            f"[{COLLECTION_NAME}] chunk over the limit: {n_tokens} tokens "
+            f"[{collection_name}] chunk over the limit: {n_tokens} tokens "
             f"(max {max_len}) in '{c['title']}' ({c['source']}). "
             f"Shorten it — do not raise the limit."
         )
     client = chromadb.PersistentClient(path=CHROMA_DIR)
     if rebuild:
         try:
-            client.delete_collection(name=COLLECTION_NAME)
+            client.delete_collection(name=collection_name)
         except Exception:
             pass  # nothing to delete on the first build
     collection = client.get_or_create_collection(
-        name=COLLECTION_NAME,
+        name=collection_name,
         metadata={"hnsw:space": "cosine"},  # explicit: do not rely on the default
     )
     if collection.count() > 0 and not rebuild:
-        print(f"{COLLECTION_NAME}: reusing {collection.count()} chunks "
+        print(f"{collection_name}: reusing {collection.count()} chunks "
               f"({EXPECTED_DIM}-dim, cosine, persistent)")
         return collection, client
     texts = [c["text"] for c in chunks]
     embeddings = model.encode(texts, normalize_embeddings=True).tolist()
     assert all(len(e) == EXPECTED_DIM for e in embeddings), (
-        f"[{COLLECTION_NAME}] dimension mismatch: expected {EXPECTED_DIM}"
+        f"[{collection_name}] dimension mismatch: expected {EXPECTED_DIM}"
     )
     assert len(embeddings) == len(chunks)
     collection.add(
@@ -306,7 +439,7 @@ def build_collection(model, chunks, rebuild=False):
                     "strategy": c["strategy"],
                     "window_text": c.get("window_text", "")} for c in chunks],
     )
-    print(f"{COLLECTION_NAME}: {collection.count()} chunks "
+    print(f"{collection_name}: {collection.count()} chunks "
           f"({EXPECTED_DIM}-dim, cosine, persistent)")
     return collection, client
 
@@ -428,17 +561,99 @@ class WindowReranker(BaseDocumentCompressor):
         return self._map_back(pairs, ranked)
 
 
+# --- Capped auto-merging (Week 10 Step 2 fix 2, Dec 6) ---
+# Q4 and Q10 are window failures: the right section is retrieved, but
+# the wrong window reaches the generator (Q4's tool list sits later in
+# the week4 module docstring than the retrieved opening window; Q10's
+# Week 7 verdict sits in a different Phase 2 window than the one
+# retrieved). Literal parent-section merging is too coarse — Phase 1
+# is ~1,108 tokens, Phase 2 ~2,090, both over the cross-encoder's
+# ~495-token passage budget (Dec 6 token-limit check). So each
+# candidate is expanded toward its parent section but capped at
+# ~400 tokens, and the expansion happens at candidate stage (before
+# reranking): top-3-only merging could not fix Q6, whose verdict
+# window sits at fused rank 12, outside the top-3.
+MAX_MERGE_CHARS = 1600  # ~400 tokens at ~4 chars/token; leaves headroom under the ~495-token passage budget
+
+
+def capped_section_window(section_text, title, chunk_text, max_chars=MAX_MERGE_CHARS):
+    """A <=~400-token span of the parent section containing the chunk.
+
+    Finds the chunk's position in the section (whitespace-normalized,
+    so the sentence split can't hide it) and takes a window centered
+    on it, clamped to the section bounds. The section title is
+    prepended when the window doesn't start at the section start.
+    Returns None when the chunk can't be located — the caller then
+    leaves the document unchanged."""
+    if not section_text or not chunk_text:
+        return None
+    norm = " ".join(section_text.split())
+    anchor = " ".join(chunk_text.split())[:150]
+    pos = norm.find(anchor) if anchor else -1
+    if pos < 0:
+        return None
+    start = max(0, pos - max_chars // 2)
+    end = min(len(norm), start + max_chars)
+    start = max(0, end - max_chars)
+    window = norm[start:end]
+    if title and not window.startswith(title):
+        window = title + " " + window
+    return window
+
+
+class MergeRetriever(BaseRetriever):
+    """Expand each candidate toward its parent section (capped).
+
+    Runs on the deduped ensemble candidates, before the reranker, so
+    the reranker scores the expanded passages and the generator sees
+    them too: both the page_content and the metadata window_text are
+    replaced with the merged passage (expand_to_windows then yields
+    the same text). Citations still name the chunk's source/title.
+    A candidate whose section is unknown, or whose chunk can't be
+    located in it, passes through unchanged."""
+
+    retriever: BaseRetriever
+    sections: dict = {}
+    max_chars: int = MAX_MERGE_CHARS
+
+    def _section_key(self, metadata):
+        return f"{metadata.get('source', '')}||{metadata.get('title', '')}"
+
+    def _merge(self, doc):
+        md = dict(doc.metadata or {})
+        section = self.sections.get(self._section_key(md))
+        expanded = (capped_section_window(section, md.get("title", ""),
+                                          doc.page_content, self.max_chars)
+                    if section else None)
+        if expanded is None:
+            return doc
+        new_md = dict(md)
+        new_md["window_text"] = expanded
+        return Document(page_content=expanded, metadata=new_md)
+
+    def _get_relevant_documents(self, query, *, run_manager=None):
+        docs = self.retriever.invoke(query)
+        return [self._merge(d) for d in docs]
+
+    async def _aget_relevant_documents(self, query, *, run_manager=None):
+        return self._get_relevant_documents(query, run_manager=run_manager)
+
+
 # --- Retrieval: hybrid (dense + BM25) -> cross-encoder rerank ---
-def build_pipeline(model, chunks, client, weights):
+def build_pipeline(model, chunks, client, weights, docs=None):
     """Dense + BM25 fused by RRF, reranked by a cross-encoder. Returns the
     compression retriever (invoke it with the question) and the ensemble
     retriever (invoke it separately to see the pre-rerank ranking).
     The compression retriever sits on a DedupRetriever wrapper, so the
     reranker sees the ensemble's candidates with exact duplicates
-    removed; the raw ensemble is still returned for Stage 1 logging.
+    removed, and a MergeRetriever wrapper, so each candidate is expanded
+    toward its parent section (capped at ~400 tokens) before reranking.
+    The raw ensemble is still returned for Stage 1 logging.
     The reranker is wrapped in a WindowReranker, so it scores each
     candidate's window text — what the generator sees — instead of
-    the 2-sentence chunk."""
+    the 2-sentence chunk.
+    `docs` is the collected corpus (for the section map the merger
+    needs); without it the merger is a pass-through."""
     embeddings = SentenceTransformerEmbeddings(model)
     vectorstore = Chroma(
         client=client,
@@ -469,9 +684,17 @@ def build_pipeline(model, chunks, client, weights):
     # Rerank on the window text (Step 2 fix, Dec 6): the reranker scores
     # what the generator sees, not the 2-sentence chunk.
     window_reranker = WindowReranker(reranker=reranker)
+    # Capped auto-merging (Step 2 fix 2, Dec 6): expand each candidate
+    # toward its parent section before reranking. The section map is
+    # built from the collected docs (one entry per section); without
+    # docs the merger is a pass-through.
+    sections = {}
+    for d in (docs or []):
+        sections.setdefault(f"{d['source']}||{d['title']}", d["text"])
+    merged = MergeRetriever(retriever=deduped_ensemble, sections=sections)
     compression_retriever = ContextualCompressionRetriever(
         base_compressor=window_reranker,
-        base_retriever=deduped_ensemble,
+        base_retriever=merged,
     )
     return compression_retriever, ensemble
 
@@ -639,6 +862,11 @@ def main():
     parser.add_argument("--weights", type=float, nargs=2, default=HYBRID_WEIGHTS,
                         metavar=("DENSE", "BM25"),
                         help="hybrid weights, dense then BM25 (default: 0.6 0.4)")
+    parser.add_argument("--framework", action="store_true",
+                        help="cut the corpus with the framework splitters "
+                             "(MarkdownHeaderTextSplitter + SentenceWindowNodeParser) "
+                             "instead of the hand-rolled collector/chunker "
+                             "(Week 10 Step 2 fix 6)")
     args = parser.parse_args()
 
     if args.list:
@@ -652,18 +880,28 @@ def main():
     question = QUESTIONS[args.question - 1]
 
     # Step 0: corpus + window chunks, then the collection (rebuilt on --rebuild).
-    docs = collect_docs(DOCS_DIR)
-    print(f"Collected {len(docs)} documents from {DOCS_DIR} "
-          f"(target: 97, the Week 8 count — if this differs, check the folder)")
-    chunks = [c for d in docs for c in sentence_window_chunks(d)]
-    print(f"Sentence-window: {len(chunks)} chunks from {len(docs)} documents")
+    if args.framework:
+        docs = collect_docs_fw(DOCS_DIR)
+        print(f"Collected {len(docs)} documents from {DOCS_DIR} (framework splitters)")
+        chunks = [c for d in docs for c in framework_window_chunks(d)]
+        print(f"Framework sentence-window: {len(chunks)} chunks from {len(docs)} documents")
+        collection_name = COLLECTION_NAME_FW
+    else:
+        docs = collect_docs(DOCS_DIR)
+        print(f"Collected {len(docs)} documents from {DOCS_DIR} "
+              f"(target: 97, the Week 8 count — if this differs, check the folder)")
+        chunks = [c for d in docs for c in sentence_window_chunks(d)]
+        print(f"Sentence-window: {len(chunks)} chunks from {len(docs)} documents")
+        collection_name = COLLECTION_NAME
 
     model = SentenceTransformer(MODEL_NAME)
     print(f"Loaded {MODEL_NAME} — max_seq_length={model.max_seq_length}")
-    _, client = build_collection(model, chunks, rebuild=args.rebuild)
+    _, client = build_collection(model, chunks, rebuild=args.rebuild,
+                                 collection_name=collection_name)
 
     # Steps 1-2: hybrid retrieval + rerank.
-    retriever, ensemble = build_pipeline(model, chunks, client, weights=args.weights)
+    retriever, ensemble = build_pipeline(model, chunks, client, weights=args.weights,
+                                         docs=docs)
 
     # Step 3: generation (needs ANTHROPIC_API_KEY in .env or the environment).
     # No temperature/top_p/top_k: models released after Claude Opus 4.6

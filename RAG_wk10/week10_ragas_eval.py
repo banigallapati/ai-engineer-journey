@@ -25,7 +25,12 @@ state the asked-for fact, and a one-line description counts as an
 answer — picked up here automatically too. The question-restating
 filter (Dec 6, his call) is also in the Week 9 app (collect_docs
 excludes test-questions sections from the corpus); it changes the
-corpus, so the re-run must rebuild the collection (--rebuild).
+corpus, so the re-run must rebuild the collection (--rebuild). The
+capped auto-merging fix (Dec 6, his call) is also in the Week 9 app
+(MergeRetriever in build_pipeline, fed the collected docs) and is
+picked up the same way: each candidate is expanded toward its parent
+section (max ~400 tokens) before reranking. It does not change the
+corpus or the collection, so its re-run uses --no-rebuild.
 
 Judge setup (per the deep dive — the one reference written with an
 Anthropic judge):
@@ -88,6 +93,17 @@ Usage (run from RAG_wk10/):
   python week10_ragas_eval.py --rescore eval_samples.json --limit 1
                                               # smoke test: 1 question, 4 jobs, writes eval_smoke.csv
                                               # score saved samples with both judges
+  python week10_ragas_eval.py --framework --rebuild
+                                              # Step 2 fix 6 (framework splitters): cut the corpus
+                                              # with MarkdownHeaderTextSplitter + LlamaIndex
+                                              # SentenceWindowNodeParser, build a separate
+                                              # collection, run all 15; outputs go to
+                                              # eval_fw_samples.json / eval_fw.csv /
+                                              # eval_fw_log.txt. --rebuild because the
+                                              # chunking (and therefore the collection) is new.
+                                              # Needs: pip install llama-index-core
+                                              # langchain-text-splitters, plus NLTK data
+                                              # (punkt_tab, stopwords) — see week9_rag_app.py.
   python week10_ragas_eval.py --no-rebuild --samples-out eval_dedupe_samples.json --scores-out eval_dedupe.csv --log-out eval_dedupe_log.txt
                                               # Step 2 fix 1 (dedupe): re-run the pipeline + scoring
                                               # with explicit outputs, so the baseline files are
@@ -106,6 +122,11 @@ Usage (run from RAG_wk10/):
                                               # changes (test-questions sections excluded), so the
                                               # collection must be rebuilt — use --rebuild, not
                                               # --no-rebuild, with explicit outputs
+  python week10_ragas_eval.py --no-rebuild --samples-out eval_merge_samples.json --scores-out eval_merge.csv --log-out eval_merge_log.txt
+                                              # Step 2 fix 2 (capped auto-merging): the corpus and
+                                              # collection are unchanged (merging happens at
+                                              # retrieval time), so --no-rebuild, with explicit
+                                              # outputs
 
 Outputs (in RAG_wk10/):
   eval_samples.json     — the 15 samples (question, contexts, answer, ground truth, gate, cost)
@@ -500,6 +521,16 @@ def main():
                              "eval_smoke_qwen.csv with --second-judge) unless "
                              "--samples-out / --scores-out / --log-out say "
                              "otherwise, so the baseline files are left alone.")
+    parser.add_argument("--framework", action="store_true",
+                        help="cut the corpus with the framework splitters "
+                             "(LangChain MarkdownHeaderTextSplitter + LlamaIndex "
+                             "SentenceWindowNodeParser) instead of the hand-rolled "
+                             "collector/chunker, into a separate collection "
+                             "(Week 10 Step 2 fix 6). With --framework the "
+                             "outputs go to eval_fw_samples.json / eval_fw.csv / "
+                             "eval_fw_log.txt (and eval_fw_qwen.csv with "
+                             "--second-judge) unless --samples-out / "
+                             "--scores-out / --log-out say otherwise.")
     parser.add_argument("--samples-out", default=None,
                         help="where to save the samples (default: eval_samples.json, "
                              "or eval_smoke_samples.json with --limit)")
@@ -521,15 +552,18 @@ def main():
 
     # --limit is a smoke test: its outputs go to eval_smoke.* unless the
     # caller names explicit files, so a smoke run never clobbers the
-    # baseline files.
+    # baseline files. --framework is the same idea: its outputs go to
+    # eval_fw.* unless the caller names explicit files.
+    out_stem = ("eval_fw" if args.framework else
+                "eval_smoke" if args.limit else None)
     samples_path = HERE / (args.samples_out or
-                           ("eval_smoke_samples.json" if args.limit
+                           (f"{out_stem}_samples.json" if out_stem
                             else "eval_samples.json"))
     scores_path = HERE / (args.scores_out or
-                          ("eval_smoke.csv" if args.limit
+                          (f"{out_stem}.csv" if out_stem
                            else "eval_baseline.csv"))
     log_path = HERE / (args.log_out or
-                       ("eval_smoke_log.txt" if args.limit
+                       (f"{out_stem}_log.txt" if out_stem
                         else "eval_baseline_log.txt"))
 
     model = None  # the loaded mpnet model (pipeline runs only; --rescore has none)
@@ -544,21 +578,33 @@ def main():
                   f"— scores go to {scores_path}")
     else:
         # Step 0 check: the refreshed schedule doc must be in the corpus.
-        docs = wk9.collect_docs(wk9.DOCS_DIR)
-        print(f"Collected {len(docs)} documents from {wk9.DOCS_DIR} "
-              f"(Week 9 run: 102 — the refreshed schedule doc adds the "
-              f"Week 9 write-up; a small change here is expected)")
-        chunks = [c for d in docs for c in wk9.sentence_window_chunks(d)]
-        print(f"Sentence-window: {len(chunks)} chunks from {len(docs)} documents")
+        if args.framework:
+            docs = wk9.collect_docs_fw(wk9.DOCS_DIR)
+            print(f"Collected {len(docs)} documents from {wk9.DOCS_DIR} "
+                  f"(framework splitters: MarkdownHeaderTextSplitter + "
+                  f"SentenceWindowNodeParser)")
+            chunks = [c for d in docs for c in wk9.framework_window_chunks(d)]
+            print(f"Framework sentence-window: {len(chunks)} chunks "
+                  f"from {len(docs)} documents")
+            collection_name = wk9.COLLECTION_NAME_FW
+        else:
+            docs = wk9.collect_docs(wk9.DOCS_DIR)
+            print(f"Collected {len(docs)} documents from {wk9.DOCS_DIR} "
+                  f"(Week 9 run: 102 — the refreshed schedule doc adds the "
+                  f"Week 9 write-up; a small change here is expected)")
+            chunks = [c for d in docs for c in wk9.sentence_window_chunks(d)]
+            print(f"Sentence-window: {len(chunks)} chunks from {len(docs)} documents")
+            collection_name = wk9.COLLECTION_NAME
 
         from sentence_transformers import SentenceTransformer
 
         model = SentenceTransformer(wk9.MODEL_NAME)
         print(f"Loaded {wk9.MODEL_NAME} — max_seq_length={model.max_seq_length}")
-        _, client = wk9.build_collection(model, chunks, rebuild=args.rebuild)
+        _, client = wk9.build_collection(model, chunks, rebuild=args.rebuild,
+                                         collection_name=collection_name)
 
         retriever, ensemble = wk9.build_pipeline(
-            model, chunks, client, weights=args.weights)
+            model, chunks, client, weights=args.weights, docs=docs)
 
         try:
             from langchain_anthropic import ChatAnthropic
@@ -641,7 +687,7 @@ def main():
                   f"  python week10_ragas_eval.py --rescore {saved} --second-judge")
         else:
             qwen_path = HERE / (args.second_judge_out or
-                                ("eval_smoke_qwen.csv" if args.limit
+                                (f"{out_stem}_qwen.csv" if out_stem
                                  else "eval_baseline_qwen.csv"))
             print("\nSecond-judge per-question scores (Ollama qwen2:7b):")
             print(qwen_df.to_string(index=False))
