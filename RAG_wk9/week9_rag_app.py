@@ -68,6 +68,7 @@ Usage:
   python week9_rag_app.py --question 1 --rebuild   # rebuild the Chroma collection
   python week9_rag_app.py --question 1 --framework --rebuild  # framework splitters (Step 2 fix 6)
   python week9_rag_app.py --question 1 --semantic --rebuild   # semantic boundaries (Week 11 carryover 1)
+  python week9_rag_app.py --question 1 --semantic --merge     # semantic boundaries + capped merging
 
 Install (fresh environment only):
   pip install langchain langchain-anthropic langchain-community \\
@@ -990,8 +991,19 @@ def main():
                              "(adjacent-sentence similarity below 0.119, "
                              "p10 of the corpus distribution) instead of "
                              "fixed sentence windows; capped merging is "
-                             "skipped (Week 11 carryover 1)")
+                             "skipped unless --merge is given "
+                             "(Week 11 carryover 1)")
+    parser.add_argument("--merge", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="capped auto-merging before reranking. Default: "
+                             "on, except with --semantic where it is off. "
+                             "--merge forces it on (semantic + merging); "
+                             "--no-merge forces it off.")
     args = parser.parse_args()
+
+    # Merging default: on, except semantic (off, Dec 12). --merge /
+    # --no-merge override.
+    merge = (not args.semantic) if args.merge is None else args.merge
 
     if args.list:
         for i, q in enumerate(QUESTIONS, start=1):
@@ -1019,7 +1031,8 @@ def main():
         print(f"Collected {len(docs)} documents from {DOCS_DIR} (semantic boundaries)")
         chunks = [c for d in docs for c in semantic_chunks(d, model)]
         print(f"Semantic: {len(chunks)} chunks from {len(docs)} documents "
-              f"(threshold {SEMANTIC_THRESHOLD}, merging skipped)")
+              f"(threshold {SEMANTIC_THRESHOLD}, "
+              f"merging {'on' if merge else 'skipped'})")
         collection_name = COLLECTION_NAME_SEM
     else:
         docs = collect_docs(DOCS_DIR)
@@ -1036,7 +1049,7 @@ def main():
     retriever, ensemble = build_pipeline(model, chunks, client, weights=args.weights,
                                          docs=docs,
                                          collection_name=collection_name,
-                                         merge=not args.semantic)
+                                         merge=merge)
 
     # Step 3: generation (needs ANTHROPIC_API_KEY in .env or the environment).
     # No temperature/top_p/top_k: models released after Claude Opus 4.6

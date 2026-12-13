@@ -112,6 +112,13 @@ Usage (run from RAG_wk10/):
                                               # go to eval_sem_samples.json / eval_sem.csv /
                                               # eval_sem_log.txt. --rebuild, same reason.
                                               # (punkt_tab, stopwords) — see week9_rag_app.py.
+  python week10_ragas_eval.py --semantic --merge --no-rebuild
+                                              # Semantic boundaries WITH capped merging
+                                              # (Dec 12 follow-up: the no-merge run scored
+                                              # hand 8/15; this isolates whether the loss
+                                              # was the boundaries or the missing span).
+                                              # Same collection, so --no-rebuild. Outputs
+                                              # go to eval_semmerge_*.
   python week10_ragas_eval.py --no-rebuild --samples-out eval_dedupe_samples.json --scores-out eval_dedupe.csv --log-out eval_dedupe_log.txt
                                               # Step 2 fix 1 (dedupe): re-run the pipeline + scoring
                                               # with explicit outputs, so the baseline files are
@@ -545,12 +552,23 @@ def main():
                              "(split where adjacent-sentence similarity falls "
                              "below 0.119, p10 of the corpus distribution) "
                              "into topic-sized chunks in a separate collection, "
-                             "capped merging skipped (Week 11 carryover 1). "
+                             "capped merging skipped unless --merge is given "
+                             "(Week 11 carryover 1). "
                              "With --semantic the outputs go to "
                              "eval_sem_samples.json / eval_sem.csv / "
-                             "eval_sem_log.txt (and eval_sem_qwen.csv with "
+                             "eval_sem_log.txt (eval_semmerge_* with --merge; "
+                             "and eval_sem_qwen.csv with "
                              "--second-judge) unless --samples-out / "
                              "--scores-out / --log-out say otherwise.")
+    parser.add_argument("--merge", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="capped auto-merging before reranking. Default: "
+                             "on, except with --semantic where it is off "
+                             "(Dec 12: merging would re-add the text the "
+                             "semantic boundary excluded). --merge forces it "
+                             "on (semantic + merging); --no-merge forces it "
+                             "off. A non-default setting changes the output "
+                             "stem so earlier runs are not overwritten.")
     parser.add_argument("--samples-out", default=None,
                         help="where to save the samples (default: eval_samples.json, "
                              "or eval_smoke_samples.json with --limit)")
@@ -570,13 +588,27 @@ def main():
                              "eval_smoke_qwen.csv with --limit)")
     args = parser.parse_args()
 
+    # Merging default: on, except semantic (off, Dec 12). --merge /
+    # --no-merge override. A non-default setting gets its own output
+    # stem below so it never overwrites the default run's files.
+    merge = (not args.semantic) if args.merge is None else args.merge
+
     # --limit is a smoke test: its outputs go to eval_smoke.* unless the
     # caller names explicit files, so a smoke run never clobbers the
     # baseline files. --framework / --semantic are the same idea: their
     # outputs go to eval_fw.* / eval_sem.* unless the caller names files.
-    out_stem = ("eval_fw" if args.framework else
-                "eval_sem" if args.semantic else
-                "eval_smoke" if args.limit else None)
+    if args.framework:
+        out_stem = "eval_fw" if merge else "eval_fw_nomerge"
+    elif args.semantic:
+        out_stem = "eval_semmerge" if merge else "eval_sem"
+    elif not merge:
+        out_stem = "eval_nomerge"
+    elif args.limit:
+        out_stem = "eval_smoke"
+    else:
+        out_stem = None
+    if args.limit and out_stem not in (None, "eval_smoke"):
+        out_stem += "_smoke"  # a smoke run never clobbers a full run
     samples_path = HERE / (args.samples_out or
                            (f"{out_stem}_samples.json" if out_stem
                             else "eval_samples.json"))
@@ -636,7 +668,7 @@ def main():
 
         retriever, ensemble = wk9.build_pipeline(
             model, chunks, client, weights=args.weights, docs=docs,
-            collection_name=collection_name, merge=not args.semantic)
+            collection_name=collection_name, merge=merge)
 
         try:
             from langchain_anthropic import ChatAnthropic
