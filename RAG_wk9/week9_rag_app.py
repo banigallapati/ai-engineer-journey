@@ -854,9 +854,27 @@ def expand_to_windows(docs):
     return expanded
 
 
+def _citation_key(source, title):
+    """Normalize a (source, title) pair for citation matching.
+
+    Source reduces to its basename: the passage header shows the full
+    path, but the generator often cites the bare filename — exact-path
+    matching false-alarmed on those (baseline Q2/Q3/Q7/Q8, Dec 6).
+    The title drops a leading "section:" — the passage header format
+    "(source: ..., section: ...)" that the generator sometimes copies
+    into the citation. A one-character filename slip still fails:
+    the basenames differ (Week 9 Q8, the gate's first true positive).
+    """
+    title = title.strip()
+    if title.lower().startswith("section:"):
+        title = title[len("section:"):].strip()
+    return (Path(source.strip()).name, title)
+
+
 def check_citations(answer, retrieved_docs):
     """Code-gate for generation: every [source: ...] citation must name a
-    chunk that was actually retrieved. An answer with neither a citation nor
+    chunk that was actually retrieved, matched on basename + title
+    (see _citation_key). An answer with neither a citation nor
     the abstention fails the gate. Returns (passed, problems)."""
     if answer.strip() == NOT_IN_DOCS:
         return True, []
@@ -867,11 +885,12 @@ def check_citations(answer, retrieved_docs):
     cited = re.findall(r"\[source:\s*([^,\]]+),\s*([^\]]+)\]", answer)
     if not cited:
         return False, ["answer has no citation and is not an abstention"]
-    retrieved = {(d.metadata.get("source", ""), d.metadata.get("title", ""))
+    retrieved = {_citation_key(d.metadata.get("source", ""),
+                               d.metadata.get("title", ""))
                  for d in retrieved_docs}
     problems = []
     for source, title in cited:
-        if (source.strip(), title.strip()) not in retrieved:
+        if _citation_key(source, title) not in retrieved:
             problems.append(f"citation to a chunk that was not retrieved: "
                             f"[{source.strip()}, {title.strip()}]")
     return (not problems), problems
