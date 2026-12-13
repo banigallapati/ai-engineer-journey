@@ -21,6 +21,13 @@ Pipeline, in order:
      separate collection (notes_window_mpnet_fw), for a head-to-head
      comparison. The .py docstring harvest has no framework equivalent
      and stays custom in both paths.
+     Semantic boundaries (Week 11 carryover 1, Dec 12): --semantic
+     groups the same sentences by embedding similarity — split where
+     neighboring sentences fall below 0.119 (p10 of the corpus
+     distribution, measured Dec 12) — into topic-sized chunks in
+     their own collection (notes_semantic_mpnet), window_text = the
+     chunk itself, capped merging skipped (it would re-add the text
+     the boundary excluded).
   3. Dense retrieval: Chroma + mpnet, cosine, embeddings passed explicitly.
   4. Hybrid retrieval: dense (k=10) + BM25 (k=10), fused by
      EnsembleRetriever with reciprocal rank fusion, weights 0.6 / 0.4.
@@ -60,6 +67,7 @@ Usage:
   python week9_rag_app.py --list
   python week9_rag_app.py --question 1 --rebuild   # rebuild the Chroma collection
   python week9_rag_app.py --question 1 --framework --rebuild  # framework splitters (Step 2 fix 6)
+  python week9_rag_app.py --question 1 --semantic --rebuild   # semantic boundaries (Week 11 carryover 1)
 
 Install (fresh environment only):
   pip install langchain langchain-anthropic langchain-community \\
@@ -115,6 +123,7 @@ DOCS_DIR = Path("docs")  # corpus lives in RAG_wk9/docs/ (keeps the
 CHROMA_DIR = "./chroma_db"
 COLLECTION_NAME = "notes_window_mpnet_wk9"
 COLLECTION_NAME_FW = "notes_window_mpnet_fw"  # framework splitters (Week 10 Step 2 fix 6): a separate collection so the two chunkings never mix
+COLLECTION_NAME_SEM = "notes_semantic_mpnet"  # semantic boundaries (Week 11 carryover 1): separate collection, same reason
 MODEL_NAME = "all-mpnet-base-v2"  # embeddings for the dense side
 EXPECTED_DIM = 768
 RERANKER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
@@ -372,6 +381,101 @@ def sentence_window_chunks(doc, window=WINDOW_SENTENCES, context=WINDOW_CONTEXT)
             "parent": doc["id"],
             "window_text": " ".join(sentences[lo:hi]),
         })
+    return chunks
+
+
+# --- Semantic chunking: embedding-based boundaries (Week 11 carryover 1) ---
+SEMANTIC_THRESHOLD = 0.119  # p10 of the adjacent-sentence similarity
+# distribution over the corpus (99 docs, 524 sentences, 425 pairs; mean
+# sim 0.306, median 0.283 — measured Dec 12, 2026 with
+# diag_sentence_similarities.py). A boundary wherever neighboring
+# sentences fall below it. Chosen from the distribution, not guessed;
+# his call Dec 12 (p10 over p15, merging skipped for the semantic run).
+SEMANTIC_MIN_CHARS = 100    # chunks smaller than this merge into a neighbor
+
+
+def semantic_chunks(doc, model, threshold=SEMANTIC_THRESHOLD):
+    """Topic-sized chunks: split where adjacent-sentence similarity drops.
+
+    Same sentences as the hand-rolled chunker (split_sentences); only the
+    grouping differs. Raw split at the threshold, tiny chunks merge into
+    a neighbor, then any chunk over the token gate splits at its weakest
+    internal boundary, recursively — one schedule section runs 34
+    sentences with no weak boundary, so the max-split is not optional.
+    window_text is the chunk itself: the chunk is the topic unit, and the
+    semantic run skips capped merging, which would re-add the text the
+    boundary excluded. Needs the embedding model (the other chunkers
+    don't), so callers load it before chunking.
+    """
+    sentences = split_sentences(doc["text"])
+    if not sentences:
+        return []
+    if len(sentences) > 1:
+        emb = model.encode(sentences, normalize_embeddings=True)
+        sims = (emb[:-1] * emb[1:]).sum(axis=1).tolist()
+    else:
+        sims = []
+
+    # Raw split: a boundary wherever similarity falls below the threshold.
+    groups, start = [], 0
+    for i, sim in enumerate(sims):
+        if sim < threshold:
+            groups.append((start, i + 1))
+            start = i + 1
+    groups.append((start, len(sentences)))
+
+    def group_chars(group):
+        return len(" ".join(sentences[group[0]:group[1]]))
+
+    # Tiny chunks merge into the next chunk (a fragment usually
+    # introduces what follows); a tiny last chunk merges into the previous.
+    merged = []
+    for group in groups:
+        if merged and group_chars(merged[-1]) < SEMANTIC_MIN_CHARS:
+            merged[-1] = (merged[-1][0], group[1])
+        else:
+            merged.append(group)
+    if len(merged) > 1 and group_chars(merged[-1]) < SEMANTIC_MIN_CHARS:
+        merged[-2] = (merged[-2][0], merged[-1][1])
+        merged.pop()
+    groups = merged
+
+    def split_to_gate(group):
+        """Chunk texts for one group, split at weakest internal boundaries
+        until every piece fits the token gate."""
+        start, end = group
+        text = " ".join(sentences[start:end])
+        if token_count(model, text) <= model.max_seq_length:
+            return [text]
+        if end - start == 1:
+            # One sentence over the gate (none in this corpus, measured
+            # Dec 12): hard-split by characters, like the hand-rolled
+            # chunker's long-sentence handling.
+            pieces, rest = [], text
+            while rest:
+                piece = rest[:1400]
+                while (len(piece) > 100
+                       and token_count(model, piece) > model.max_seq_length):
+                    piece = piece[:len(piece) // 2]
+                pieces.append(piece)
+                rest = rest[len(piece):]
+            return pieces
+        weakest = min(range(start, end - 1), key=lambda i: sims[i])
+        return (split_to_gate((start, weakest + 1))
+                + split_to_gate((weakest + 1, end)))
+
+    chunks = []
+    for group in groups:
+        for text in split_to_gate(group):
+            chunks.append({
+                "id": f"{doc['id']}::sem{len(chunks)}",
+                "title": doc["title"],
+                "text": text,
+                "source": doc["source"],
+                "strategy": "semantic",
+                "parent": doc["id"],
+                "window_text": text,
+            })
     return chunks
 
 
@@ -640,7 +744,8 @@ class MergeRetriever(BaseRetriever):
 
 
 # --- Retrieval: hybrid (dense + BM25) -> cross-encoder rerank ---
-def build_pipeline(model, chunks, client, weights, docs=None):
+def build_pipeline(model, chunks, client, weights, docs=None,
+                   collection_name=COLLECTION_NAME, merge=True):
     """Dense + BM25 fused by RRF, reranked by a cross-encoder. Returns the
     compression retriever (invoke it with the question) and the ensemble
     retriever (invoke it separately to see the pre-rerank ranking).
@@ -653,11 +758,18 @@ def build_pipeline(model, chunks, client, weights, docs=None):
     candidate's window text — what the generator sees — instead of
     the 2-sentence chunk.
     `docs` is the collected corpus (for the section map the merger
-    needs); without it the merger is a pass-through."""
+    needs); without it the merger is a pass-through. `merge=False`
+    skips the merger entirely (the semantic run: merging would re-add
+    the text the boundary excluded).
+    `collection_name` MUST be the collection build_collection built.
+    It was hardcoded to COLLECTION_NAME until Dec 12, 2026, which made
+    the framework-splitters run read hand-rolled chunks on the dense
+    side while BM25 read framework chunks — a mixed pipeline, so that
+    run's 9/15 is not a clean measurement of the framework chunking."""
     embeddings = SentenceTransformerEmbeddings(model)
     vectorstore = Chroma(
         client=client,
-        collection_name=COLLECTION_NAME,
+        collection_name=collection_name,
         embedding_function=embeddings,
     )
     dense_retriever = vectorstore.as_retriever(search_kwargs={"k": DENSE_K})
@@ -687,14 +799,19 @@ def build_pipeline(model, chunks, client, weights, docs=None):
     # Capped auto-merging (Step 2 fix 2, Dec 6): expand each candidate
     # toward its parent section before reranking. The section map is
     # built from the collected docs (one entry per section); without
-    # docs the merger is a pass-through.
-    sections = {}
-    for d in (docs or []):
-        sections.setdefault(f"{d['source']}||{d['title']}", d["text"])
-    merged = MergeRetriever(retriever=deduped_ensemble, sections=sections)
+    # docs the merger is a pass-through. merge=False skips it entirely
+    # (semantic run, Dec 12 — his call).
+    if merge:
+        sections = {}
+        for d in (docs or []):
+            sections.setdefault(f"{d['source']}||{d['title']}", d["text"])
+        base_retriever = MergeRetriever(retriever=deduped_ensemble,
+                                        sections=sections)
+    else:
+        base_retriever = deduped_ensemble
     compression_retriever = ContextualCompressionRetriever(
         base_compressor=window_reranker,
-        base_retriever=merged,
+        base_retriever=base_retriever,
     )
     return compression_retriever, ensemble
 
@@ -862,11 +979,18 @@ def main():
     parser.add_argument("--weights", type=float, nargs=2, default=HYBRID_WEIGHTS,
                         metavar=("DENSE", "BM25"),
                         help="hybrid weights, dense then BM25 (default: 0.6 0.4)")
-    parser.add_argument("--framework", action="store_true",
+    chunking = parser.add_mutually_exclusive_group()
+    chunking.add_argument("--framework", action="store_true",
                         help="cut the corpus with the framework splitters "
                              "(MarkdownHeaderTextSplitter + SentenceWindowNodeParser) "
                              "instead of the hand-rolled collector/chunker "
                              "(Week 10 Step 2 fix 6)")
+    chunking.add_argument("--semantic", action="store_true",
+                        help="cut the corpus at embedding-based boundaries "
+                             "(adjacent-sentence similarity below 0.119, "
+                             "p10 of the corpus distribution) instead of "
+                             "fixed sentence windows; capped merging is "
+                             "skipped (Week 11 carryover 1)")
     args = parser.parse_args()
 
     if args.list:
@@ -879,13 +1003,24 @@ def main():
 
     question = QUESTIONS[args.question - 1]
 
-    # Step 0: corpus + window chunks, then the collection (rebuilt on --rebuild).
+    # Step 0: corpus + chunks, then the collection (rebuilt on --rebuild).
+    # The model loads first: the semantic chunker needs it to embed
+    # sentences before it can find the boundaries.
+    model = SentenceTransformer(MODEL_NAME)
+    print(f"Loaded {MODEL_NAME} — max_seq_length={model.max_seq_length}")
     if args.framework:
         docs = collect_docs_fw(DOCS_DIR)
         print(f"Collected {len(docs)} documents from {DOCS_DIR} (framework splitters)")
         chunks = [c for d in docs for c in framework_window_chunks(d)]
         print(f"Framework sentence-window: {len(chunks)} chunks from {len(docs)} documents")
         collection_name = COLLECTION_NAME_FW
+    elif args.semantic:
+        docs = collect_docs(DOCS_DIR)
+        print(f"Collected {len(docs)} documents from {DOCS_DIR} (semantic boundaries)")
+        chunks = [c for d in docs for c in semantic_chunks(d, model)]
+        print(f"Semantic: {len(chunks)} chunks from {len(docs)} documents "
+              f"(threshold {SEMANTIC_THRESHOLD}, merging skipped)")
+        collection_name = COLLECTION_NAME_SEM
     else:
         docs = collect_docs(DOCS_DIR)
         print(f"Collected {len(docs)} documents from {DOCS_DIR} "
@@ -894,14 +1029,14 @@ def main():
         print(f"Sentence-window: {len(chunks)} chunks from {len(docs)} documents")
         collection_name = COLLECTION_NAME
 
-    model = SentenceTransformer(MODEL_NAME)
-    print(f"Loaded {MODEL_NAME} — max_seq_length={model.max_seq_length}")
     _, client = build_collection(model, chunks, rebuild=args.rebuild,
                                  collection_name=collection_name)
 
     # Steps 1-2: hybrid retrieval + rerank.
     retriever, ensemble = build_pipeline(model, chunks, client, weights=args.weights,
-                                         docs=docs)
+                                         docs=docs,
+                                         collection_name=collection_name,
+                                         merge=not args.semantic)
 
     # Step 3: generation (needs ANTHROPIC_API_KEY in .env or the environment).
     # No temperature/top_p/top_k: models released after Claude Opus 4.6

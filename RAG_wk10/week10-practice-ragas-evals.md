@@ -2,12 +2,15 @@
 
 **Status:** Week 10 COMPLETE Dec 10, 2026 (done early — officially
 Dec 21–27, LIGHT WEEK, Cancun trip; marked done Dec 10, his call).
-Seven scored runs: baseline + six Step 2 fixes, hand verdict 11/15
-through merging, 9/15 with the framework splitters. Eval report:
+Eight scored runs: baseline + six Step 2 fixes + the clean
+framework re-run (Dec 12, after a collection bug invalidated the
+Dec 10 framework run), hand verdict 11/15 through merging, 12/15
+with the framework splitters run correctly. Eval report:
 RAG_wk10/eval_report.md. Closing note drafted from the numbers
-Dec 10 — edit as you like. Unanswered items carried to Week 11:
-embedding-based chunk boundaries, citation-gate fix, Q6/Q9
-reranker-preference, merging tradeoff.
+Dec 10, framework passage in his own words Dec 12. Unanswered
+items carried to Week 11: embedding-based chunk boundaries
+(started Dec 12), citation-gate fix, Q6/Q9 reranker-preference,
+merging tradeoff.
 
 **Why this week matters:** Week 9 judged the pipeline by hand — the
 RAG triad as a checklist, ranks by eye. That doesn't scale, and it
@@ -545,6 +548,27 @@ week is done, the baseline + report is the must-have:
    stays the default; the framework path stays an option
    (`--framework`). Cost: judge $0.7361, pipeline $0.0990,
    combined $0.8351; seven-run eval total now $5.27.
+   **Correction + clean re-run, Dec 12:** the Dec 10 run was a
+   mixed pipeline — `build_pipeline` hardcoded the hand-rolled
+   collection for dense retrieval, so dense read hand-rolled
+   chunks while BM25 read framework chunks (found while wiring
+   the semantic chunker; fixed the same day, collection name is
+   now a parameter). Clean re-run Dec 12 (his call): faith
+   0.913, rel 0.546, prec 0.656, rec 0.633, hand verdict
+   **12/15** — best of any run; misses Q6, Q9, Q15 only. Vs the
+   merge run it fixes Q5; Q8/Q10/Q12 all correct; precision and
+   recall match merging exactly, faithfulness is the highest
+   recorded. His words: "Framework splitter with wrong hybrid
+   model i.e. BM25 using framework and dense using the old hand
+   rolled caused the model degradation and got only 9/15 right.
+   But fixing the bug and using the framework splitter correctly
+   for both BM25 and dense embeddings actually performed better
+   than the hand rolled splitting and gave the best performance
+   and got 12/15. But a single question improvement is still
+   within noise and we should be careful to switch the default
+   splitting logic." Q6/Q9 miss in every run — reranker
+   preference stands as the lever there. Cost: judge $0.7001,
+   pipeline $0.1049, combined $0.8050; eight-run total $6.08.
 7. **Embedding-based chunk boundaries (carried over from Week 8,
    his call Nov 26)** — the Week 8 stretch variant: embed each
    sentence with mpnet, split where the cosine similarity between
@@ -659,21 +683,31 @@ final (0.494) — the spec's context-precision prediction was wrong.
 - [x] One-page eval report written (`RAG_wk10/eval_report.md`) —
       done Dec 6, 2026: aggregate scores, lowest metric and why,
       per-question table, judge caveat. Framework run added
-      Dec 10 (seven runs, hand 9/15, recall the lowest metric).
+      Dec 10; clean re-run Dec 12 after the collection bug
+      (eight runs, hand 12/15, relevancy still the lowest metric).
 - [x] A short note, in your own words, on what the scores said —
       which metric was lowest, whether the fixes moved it, and
       whether you trust the judge — drafted from the numbers
-      Dec 10 (his call to mark the week done; edit as you like):
+      Dec 10 (his call to mark the week done); framework passage
+      in his own words Dec 12, after the clean re-run:
       "Answer relevancy was the lowest metric — 0.442 at baseline,
       0.494 after the fixes. The fixes moved the numbers more than
       the verdict: the filter lifted precision from 0.550 to 0.767,
       and merging lifted faithfulness from 0.692 to 0.817, but the
       hand verdict stayed 11/15 through all of them — merging fixed
-      Q4 and Q10 and broke Q5 and Q15, and the framework splitters
-      dropped it to 9/15. I don't fully trust the judge: it wobbles
-      about ±0.05 on identical samples, it's the same model as the
-      generator, and it scores abstentions badly. The hand read is
-      the authority; the judge is supporting evidence."
+      Q4 and Q10 and broke Q5 and Q15. Framework splitter with wrong
+      hybrid model i.e. BM25 using framework and dense using the old
+      hand rolled caused the model degradation and got only 9/15
+      right. But fixing the bug and using the framework splitter
+      correctly for both BM25 and dense embeddings actually
+      performed better than the hand rolled splitting and gave the
+      best performance and got 12/15. But a single question
+      improvement is still within noise and we should be careful to
+      switch the default splitting logic. I don't fully trust the
+      judge: it wobbles about ±0.05 on identical samples, it's the
+      same model as the generator, and it scores abstentions badly.
+      The hand read is the authority; the judge is supporting
+      evidence."
 
 Standing rule (Nov 26): before marking this week done, ask him
 whether he wants to do the stretch items — the Step 2 fixes not

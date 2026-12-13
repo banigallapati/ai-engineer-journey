@@ -103,6 +103,14 @@ Usage (run from RAG_wk10/):
                                               # chunking (and therefore the collection) is new.
                                               # Needs: pip install llama-index-core
                                               # langchain-text-splitters, plus NLTK data
+  python week10_ragas_eval.py --semantic --rebuild
+                                              # Week 11 carryover 1 (semantic boundaries): group
+                                              # the same sentences by embedding similarity
+                                              # (split below 0.119, p10 of the corpus
+                                              # distribution), capped merging skipped,
+                                              # separate collection, run all 15; outputs
+                                              # go to eval_sem_samples.json / eval_sem.csv /
+                                              # eval_sem_log.txt. --rebuild, same reason.
                                               # (punkt_tab, stopwords) — see week9_rag_app.py.
   python week10_ragas_eval.py --no-rebuild --samples-out eval_dedupe_samples.json --scores-out eval_dedupe.csv --log-out eval_dedupe_log.txt
                                               # Step 2 fix 1 (dedupe): re-run the pipeline + scoring
@@ -521,7 +529,8 @@ def main():
                              "eval_smoke_qwen.csv with --second-judge) unless "
                              "--samples-out / --scores-out / --log-out say "
                              "otherwise, so the baseline files are left alone.")
-    parser.add_argument("--framework", action="store_true",
+    chunking = parser.add_mutually_exclusive_group()
+    chunking.add_argument("--framework", action="store_true",
                         help="cut the corpus with the framework splitters "
                              "(LangChain MarkdownHeaderTextSplitter + LlamaIndex "
                              "SentenceWindowNodeParser) instead of the hand-rolled "
@@ -529,6 +538,17 @@ def main():
                              "(Week 10 Step 2 fix 6). With --framework the "
                              "outputs go to eval_fw_samples.json / eval_fw.csv / "
                              "eval_fw_log.txt (and eval_fw_qwen.csv with "
+                             "--second-judge) unless --samples-out / "
+                             "--scores-out / --log-out say otherwise.")
+    chunking.add_argument("--semantic", action="store_true",
+                        help="group the same sentences by embedding similarity "
+                             "(split where adjacent-sentence similarity falls "
+                             "below 0.119, p10 of the corpus distribution) "
+                             "into topic-sized chunks in a separate collection, "
+                             "capped merging skipped (Week 11 carryover 1). "
+                             "With --semantic the outputs go to "
+                             "eval_sem_samples.json / eval_sem.csv / "
+                             "eval_sem_log.txt (and eval_sem_qwen.csv with "
                              "--second-judge) unless --samples-out / "
                              "--scores-out / --log-out say otherwise.")
     parser.add_argument("--samples-out", default=None,
@@ -552,9 +572,10 @@ def main():
 
     # --limit is a smoke test: its outputs go to eval_smoke.* unless the
     # caller names explicit files, so a smoke run never clobbers the
-    # baseline files. --framework is the same idea: its outputs go to
-    # eval_fw.* unless the caller names explicit files.
+    # baseline files. --framework / --semantic are the same idea: their
+    # outputs go to eval_fw.* / eval_sem.* unless the caller names files.
     out_stem = ("eval_fw" if args.framework else
+                "eval_sem" if args.semantic else
                 "eval_smoke" if args.limit else None)
     samples_path = HERE / (args.samples_out or
                            (f"{out_stem}_samples.json" if out_stem
@@ -578,6 +599,12 @@ def main():
                   f"— scores go to {scores_path}")
     else:
         # Step 0 check: the refreshed schedule doc must be in the corpus.
+        # The model loads before chunking: the semantic chunker needs it
+        # to embed sentences before it can find the boundaries.
+        from sentence_transformers import SentenceTransformer
+
+        model = SentenceTransformer(wk9.MODEL_NAME)
+        print(f"Loaded {wk9.MODEL_NAME} — max_seq_length={model.max_seq_length}")
         if args.framework:
             docs = wk9.collect_docs_fw(wk9.DOCS_DIR)
             print(f"Collected {len(docs)} documents from {wk9.DOCS_DIR} "
@@ -587,6 +614,14 @@ def main():
             print(f"Framework sentence-window: {len(chunks)} chunks "
                   f"from {len(docs)} documents")
             collection_name = wk9.COLLECTION_NAME_FW
+        elif args.semantic:
+            docs = wk9.collect_docs(wk9.DOCS_DIR)
+            print(f"Collected {len(docs)} documents from {wk9.DOCS_DIR} "
+                  f"(semantic boundaries: split below "
+                  f"{wk9.SEMANTIC_THRESHOLD}, merging skipped)")
+            chunks = [c for d in docs for c in wk9.semantic_chunks(d, model)]
+            print(f"Semantic: {len(chunks)} chunks from {len(docs)} documents")
+            collection_name = wk9.COLLECTION_NAME_SEM
         else:
             docs = wk9.collect_docs(wk9.DOCS_DIR)
             print(f"Collected {len(docs)} documents from {wk9.DOCS_DIR} "
@@ -596,15 +631,12 @@ def main():
             print(f"Sentence-window: {len(chunks)} chunks from {len(docs)} documents")
             collection_name = wk9.COLLECTION_NAME
 
-        from sentence_transformers import SentenceTransformer
-
-        model = SentenceTransformer(wk9.MODEL_NAME)
-        print(f"Loaded {wk9.MODEL_NAME} — max_seq_length={model.max_seq_length}")
         _, client = wk9.build_collection(model, chunks, rebuild=args.rebuild,
                                          collection_name=collection_name)
 
         retriever, ensemble = wk9.build_pipeline(
-            model, chunks, client, weights=args.weights, docs=docs)
+            model, chunks, client, weights=args.weights, docs=docs,
+            collection_name=collection_name, merge=not args.semantic)
 
         try:
             from langchain_anthropic import ChatAnthropic
