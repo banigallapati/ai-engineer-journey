@@ -69,7 +69,7 @@ Usage:
   python week9_rag_app.py --question 1 --framework --rebuild  # framework splitters (Step 2 fix 6)
   python week9_rag_app.py --question 1 --semantic --rebuild   # semantic boundaries (Week 11 carryover 1)
   python week9_rag_app.py --question 1 --semantic --merge     # semantic boundaries + capped merging
-  python week9_rag_app.py --question 1 --late-merge           # merging after reranking (Dec 13)
+  python week9_rag_app.py --question 1 --merge                # merging before reranking (pre-Dec 13 default)
 
 Install (fresh environment only):
   pip install langchain langchain-anthropic langchain-community \\
@@ -767,7 +767,7 @@ def _section_map(docs):
 
 
 def build_pipeline(model, chunks, client, weights, docs=None,
-                   collection_name=COLLECTION_NAME, merge=True):
+                   collection_name=COLLECTION_NAME, merge="after"):
     """Dense + BM25 fused by RRF, reranked by a cross-encoder. Returns the
     compression retriever (invoke it with the question) and the ensemble
     retriever (invoke it separately to see the pre-rerank ranking).
@@ -781,12 +781,12 @@ def build_pipeline(model, chunks, client, weights, docs=None,
     the 2-sentence chunk.
     `docs` is the collected corpus (for the section map the merger
     needs); without it the merger is a pass-through. `merge` selects
-    the merging placement: True merges before reranking (the Dec 6
-    default), False skips the merger entirely (the semantic run:
-    merging would re-add the text the boundary excluded), and
-    "after" merges after reranking — the reranker scores window
-    text, then the top-3 are expanded for the generator (Dec 13,
-    merging-tradeoff carryover).
+    the merging placement: "after" (the default since Dec 13) merges
+    after reranking — the reranker scores window text, then the
+    top-3 are expanded for the generator; True merges before
+    reranking (the Dec 6 placement); False skips the merger
+    entirely (the semantic run: merging would re-add the text the
+    boundary excluded).
     `collection_name` MUST be the collection build_collection built.
     It was hardcoded to COLLECTION_NAME until Dec 12, 2026, which made
     the framework-splitters run read hand-rolled chunks on the dense
@@ -1035,28 +1035,36 @@ def main():
                              "(adjacent-sentence similarity below 0.119, "
                              "p10 of the corpus distribution) instead of "
                              "fixed sentence windows; capped merging is "
-                             "skipped unless --merge is given "
+                             "skipped unless --merge or --late-merge is given "
                              "(Week 11 carryover 1)")
     parser.add_argument("--merge", action=argparse.BooleanOptionalAction,
                         default=None,
-                        help="capped auto-merging before reranking. Default: "
-                             "on, except with --semantic where it is off. "
-                             "--merge forces it on (semantic + merging); "
-                             "--no-merge forces it off.")
+                        help="capped auto-merging placement. Default since "
+                             "Dec 13: after reranking (late merging), "
+                             "except with --semantic where it is off. "
+                             "--merge selects the old before-reranking "
+                             "placement; --no-merge forces it off.")
     parser.add_argument("--late-merge", action="store_true",
-                        help="merge after reranking instead of before: the "
-                             "reranker scores window text, then the top-3 "
-                             "are expanded to capped spans for the "
-                             "generator (Dec 13, merging-tradeoff "
-                             "carryover).")
+                        help="merge after reranking: the reranker scores "
+                             "window text, then the top-3 are expanded "
+                             "to capped spans for the generator. This is "
+                             "the default since Dec 13 (merging-tradeoff "
+                             "carryover); the flag stays for explicitness "
+                             "and for --semantic, where merging is off "
+                             "by default.")
     args = parser.parse_args()
     if args.late_merge and args.merge is False:
         parser.error("--late-merge and --no-merge contradict each other")
 
-    # Merging default: on, except semantic (off, Dec 12). --merge /
-    # --no-merge override; --late-merge selects the after placement.
-    merge = ("after" if args.late_merge else
-             (not args.semantic) if args.merge is None else args.merge)
+    # Merging default since Dec 13: after reranking, except semantic
+    # (off, Dec 12). --merge selects before-reranking, --no-merge off,
+    # --late-merge the after placement explicitly.
+    if args.merge is not None and not args.late_merge:
+        merge = args.merge
+    elif args.semantic and not args.late_merge:
+        merge = False
+    else:
+        merge = "after"
 
     if args.list:
         for i, q in enumerate(QUESTIONS, start=1):

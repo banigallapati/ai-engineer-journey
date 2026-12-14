@@ -559,7 +559,7 @@ def main():
                              "(split where adjacent-sentence similarity falls "
                              "below 0.119, p10 of the corpus distribution) "
                              "into topic-sized chunks in a separate collection, "
-                             "capped merging skipped unless --merge is given "
+                             "capped merging skipped unless --merge or --late-merge is given "
                              "(Week 11 carryover 1). "
                              "With --semantic the outputs go to "
                              "eval_sem_samples.json / eval_sem.csv / "
@@ -569,19 +569,23 @@ def main():
                              "--scores-out / --log-out say otherwise.")
     parser.add_argument("--merge", action=argparse.BooleanOptionalAction,
                         default=None,
-                        help="capped auto-merging before reranking. Default: "
-                             "on, except with --semantic where it is off "
+                        help="capped auto-merging placement. Default since "
+                             "Dec 13: after reranking (late merging), "
+                             "except with --semantic where it is off "
                              "(Dec 12: merging would re-add the text the "
-                             "semantic boundary excluded). --merge forces it "
-                             "on (semantic + merging); --no-merge forces it "
-                             "off. A non-default setting changes the output "
-                             "stem so earlier runs are not overwritten.")
+                             "semantic boundary excluded). --merge selects "
+                             "the old before-reranking placement; "
+                             "--no-merge forces it off. The output stem "
+                             "names the configuration that ran, so earlier "
+                             "runs are not overwritten by a different one.")
     parser.add_argument("--late-merge", action="store_true",
-                        help="merge after reranking instead of before: the "
-                             "reranker scores window text, then the top-3 "
-                             "are expanded to capped spans for the "
-                             "generator (Dec 13, merging-tradeoff "
-                             "carryover). Outputs go to eval_latemerge_* "
+                        help="merge after reranking: the reranker scores "
+                             "window text, then the top-3 are expanded "
+                             "to capped spans for the generator. This is "
+                             "the default since Dec 13 (merging-tradeoff "
+                             "carryover); the flag stays for explicitness "
+                             "and for --semantic, where merging is off "
+                             "by default. Outputs go to eval_latemerge_* "
                              "(eval_fw_latemerge_* / eval_semlatemerge_* "
                              "with --framework / --semantic).")
     parser.add_argument("--samples-out", default=None,
@@ -605,13 +609,17 @@ def main():
     if args.late_merge and args.merge is False:
         parser.error("--late-merge and --no-merge contradict each other")
 
-    # Merging default: on, except semantic (off, Dec 12). --merge /
-    # --no-merge override; --late-merge selects the after placement.
-    # A non-default setting gets its own output stem below so it never
-    # overwrites the default run's files.
-    merge = ("after" if args.late_merge else
-             (not args.semantic) if args.merge is None else args.merge)
-    print(f"Merging: {merge if merge == 'after' else 'on (before reranking)' if merge else 'off'}")
+    # Merging default since Dec 13: after reranking, except semantic
+    # (off, Dec 12). --merge selects before-reranking, --no-merge off,
+    # --late-merge the after placement explicitly. The output stem
+    # names the configuration that ran.
+    if args.merge is not None and not args.late_merge:
+        merge = args.merge
+    elif args.semantic and not args.late_merge:
+        merge = False
+    else:
+        merge = "after"
+    print(f"Merging: {'after reranking' if merge == 'after' else 'before reranking' if merge else 'off'}")
 
     # --limit is a smoke test: its outputs go to eval_smoke.* unless the
     # caller names explicit files, so a smoke run never clobbers the
