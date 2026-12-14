@@ -69,6 +69,7 @@ Usage:
   python week9_rag_app.py --question 1 --framework --rebuild  # framework splitters (Step 2 fix 6)
   python week9_rag_app.py --question 1 --semantic --rebuild   # semantic boundaries (Week 11 carryover 1)
   python week9_rag_app.py --question 1 --semantic --merge     # semantic boundaries + capped merging
+  python week9_rag_app.py --question 1 --late-merge           # merging after reranking (Dec 13)
 
 Install (fresh environment only):
   pip install langchain langchain-anthropic langchain-community \\
@@ -678,6 +679,14 @@ class WindowReranker(BaseDocumentCompressor):
 # ~400 tokens, and the expansion happens at candidate stage (before
 # reranking): top-3-only merging could not fix Q6, whose verdict
 # window sits at fused rank 12, outside the top-3.
+# Late merging (Dec 13, merging-tradeoff carryover): merging before
+# reranking confounds two effects — the generator sees more context
+# (fixes Q4/Q10) but the reranker scores diluted text (breaks Q5/Q15,
+# whose focused evidence drops out of the top-3). The before-placement
+# was for Q6, which never moved in ten runs and was reclassified
+# Dec 13 as a question/corpus artifact. merge="after" separates the
+# effects: the reranker scores the sharp window text, then only the
+# top-3 are expanded to capped spans for the generator.
 MAX_MERGE_CHARS = 1600  # ~400 tokens at ~4 chars/token; leaves headroom under the ~495-token passage budget
 
 
@@ -707,15 +716,18 @@ def capped_section_window(section_text, title, chunk_text, max_chars=MAX_MERGE_C
 
 
 class MergeRetriever(BaseRetriever):
-    """Expand each candidate toward its parent section (capped).
+    """Expand each returned document toward its parent section (capped).
 
-    Runs on the deduped ensemble candidates, before the reranker, so
-    the reranker scores the expanded passages and the generator sees
-    them too: both the page_content and the metadata window_text are
-    replaced with the merged passage (expand_to_windows then yields
-    the same text). Citations still name the chunk's source/title.
-    A candidate whose section is unknown, or whose chunk can't be
-    located in it, passes through unchanged."""
+    Placement decides the semantics (see build_pipeline): wrapping the
+    deduped ensemble merges before reranking, so the reranker scores
+    the expanded passages; wrapping the compression retriever merges
+    after reranking, so only the top-3 are expanded and the reranker
+    scores the sharp window text. Either way both the page_content
+    and the metadata window_text are replaced with the merged passage
+    (expand_to_windows then yields the same text), and citations still
+    name the chunk's source/title. A document whose section is
+    unknown, or whose chunk can't be located in it, passes through
+    unchanged."""
 
     retriever: BaseRetriever
     sections: dict = {}
@@ -745,6 +757,15 @@ class MergeRetriever(BaseRetriever):
 
 
 # --- Retrieval: hybrid (dense + BM25) -> cross-encoder rerank ---
+def _section_map(docs):
+    """source||title -> section text, for the merger. One entry per
+    section; without docs the merger is a pass-through."""
+    sections = {}
+    for d in (docs or []):
+        sections.setdefault(f"{d['source']}||{d['title']}", d["text"])
+    return sections
+
+
 def build_pipeline(model, chunks, client, weights, docs=None,
                    collection_name=COLLECTION_NAME, merge=True):
     """Dense + BM25 fused by RRF, reranked by a cross-encoder. Returns the
@@ -759,9 +780,13 @@ def build_pipeline(model, chunks, client, weights, docs=None,
     candidate's window text — what the generator sees — instead of
     the 2-sentence chunk.
     `docs` is the collected corpus (for the section map the merger
-    needs); without it the merger is a pass-through. `merge=False`
-    skips the merger entirely (the semantic run: merging would re-add
-    the text the boundary excluded).
+    needs); without it the merger is a pass-through. `merge` selects
+    the merging placement: True merges before reranking (the Dec 6
+    default), False skips the merger entirely (the semantic run:
+    merging would re-add the text the boundary excluded), and
+    "after" merges after reranking — the reranker scores window
+    text, then the top-3 are expanded for the generator (Dec 13,
+    merging-tradeoff carryover).
     `collection_name` MUST be the collection build_collection built.
     It was hardcoded to COLLECTION_NAME until Dec 12, 2026, which made
     the framework-splitters run read hand-rolled chunks on the dense
@@ -798,22 +823,22 @@ def build_pipeline(model, chunks, client, weights, docs=None,
     # what the generator sees, not the 2-sentence chunk.
     window_reranker = WindowReranker(reranker=reranker)
     # Capped auto-merging (Step 2 fix 2, Dec 6): expand each candidate
-    # toward its parent section before reranking. The section map is
-    # built from the collected docs (one entry per section); without
-    # docs the merger is a pass-through. merge=False skips it entirely
-    # (semantic run, Dec 12 — his call).
-    if merge:
-        sections = {}
-        for d in (docs or []):
-            sections.setdefault(f"{d['source']}||{d['title']}", d["text"])
+    # toward its parent section before reranking. merge="after"
+    # (Dec 13) instead expands only the reranked top-3, so the
+    # reranker scores undiluted window text. merge=False skips it
+    # entirely (semantic run, Dec 12 — his call).
+    if merge is True:
         base_retriever = MergeRetriever(retriever=deduped_ensemble,
-                                        sections=sections)
+                                        sections=_section_map(docs))
     else:
         base_retriever = deduped_ensemble
     compression_retriever = ContextualCompressionRetriever(
         base_compressor=window_reranker,
         base_retriever=base_retriever,
     )
+    if merge == "after":
+        compression_retriever = MergeRetriever(
+            retriever=compression_retriever, sections=_section_map(docs))
     return compression_retriever, ensemble
 
 
@@ -1018,11 +1043,20 @@ def main():
                              "on, except with --semantic where it is off. "
                              "--merge forces it on (semantic + merging); "
                              "--no-merge forces it off.")
+    parser.add_argument("--late-merge", action="store_true",
+                        help="merge after reranking instead of before: the "
+                             "reranker scores window text, then the top-3 "
+                             "are expanded to capped spans for the "
+                             "generator (Dec 13, merging-tradeoff "
+                             "carryover).")
     args = parser.parse_args()
+    if args.late_merge and args.merge is False:
+        parser.error("--late-merge and --no-merge contradict each other")
 
     # Merging default: on, except semantic (off, Dec 12). --merge /
-    # --no-merge override.
-    merge = (not args.semantic) if args.merge is None else args.merge
+    # --no-merge override; --late-merge selects the after placement.
+    merge = ("after" if args.late_merge else
+             (not args.semantic) if args.merge is None else args.merge)
 
     if args.list:
         for i, q in enumerate(QUESTIONS, start=1):
@@ -1051,7 +1085,7 @@ def main():
         chunks = [c for d in docs for c in semantic_chunks(d, model)]
         print(f"Semantic: {len(chunks)} chunks from {len(docs)} documents "
               f"(threshold {SEMANTIC_THRESHOLD}, "
-              f"merging {'on' if merge else 'skipped'})")
+              f"merging {merge if merge == 'after' else 'on' if merge else 'skipped'})")
         collection_name = COLLECTION_NAME_SEM
     else:
         docs = collect_docs(DOCS_DIR)

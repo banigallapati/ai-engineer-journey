@@ -119,6 +119,13 @@ Usage (run from RAG_wk10/):
                                               # was the boundaries or the missing span).
                                               # Same collection, so --no-rebuild. Outputs
                                               # go to eval_semmerge_*.
+  python week10_ragas_eval.py --late-merge --no-rebuild
+                                              # Merging AFTER reranking (Dec 13,
+                                              # merging-tradeoff carryover): reranker
+                                              # scores window text, top-3 expanded for
+                                              # the generator. Hand-rolled chunking,
+                                              # same collection, --no-rebuild. Outputs
+                                              # go to eval_latemerge_*.
   python week10_ragas_eval.py --no-rebuild --samples-out eval_dedupe_samples.json --scores-out eval_dedupe.csv --log-out eval_dedupe_log.txt
                                               # Step 2 fix 1 (dedupe): re-run the pipeline + scoring
                                               # with explicit outputs, so the baseline files are
@@ -569,6 +576,14 @@ def main():
                              "on (semantic + merging); --no-merge forces it "
                              "off. A non-default setting changes the output "
                              "stem so earlier runs are not overwritten.")
+    parser.add_argument("--late-merge", action="store_true",
+                        help="merge after reranking instead of before: the "
+                             "reranker scores window text, then the top-3 "
+                             "are expanded to capped spans for the "
+                             "generator (Dec 13, merging-tradeoff "
+                             "carryover). Outputs go to eval_latemerge_* "
+                             "(eval_fw_latemerge_* / eval_semlatemerge_* "
+                             "with --framework / --semantic).")
     parser.add_argument("--samples-out", default=None,
                         help="where to save the samples (default: eval_samples.json, "
                              "or eval_smoke_samples.json with --limit)")
@@ -587,20 +602,29 @@ def main():
                              "(default: eval_baseline_qwen.csv, or "
                              "eval_smoke_qwen.csv with --limit)")
     args = parser.parse_args()
+    if args.late_merge and args.merge is False:
+        parser.error("--late-merge and --no-merge contradict each other")
 
     # Merging default: on, except semantic (off, Dec 12). --merge /
-    # --no-merge override. A non-default setting gets its own output
-    # stem below so it never overwrites the default run's files.
-    merge = (not args.semantic) if args.merge is None else args.merge
+    # --no-merge override; --late-merge selects the after placement.
+    # A non-default setting gets its own output stem below so it never
+    # overwrites the default run's files.
+    merge = ("after" if args.late_merge else
+             (not args.semantic) if args.merge is None else args.merge)
+    print(f"Merging: {merge if merge == 'after' else 'on (before reranking)' if merge else 'off'}")
 
     # --limit is a smoke test: its outputs go to eval_smoke.* unless the
     # caller names explicit files, so a smoke run never clobbers the
     # baseline files. --framework / --semantic are the same idea: their
     # outputs go to eval_fw.* / eval_sem.* unless the caller names files.
     if args.framework:
-        out_stem = "eval_fw" if merge else "eval_fw_nomerge"
+        out_stem = {"after": "eval_fw_latemerge", True: "eval_fw",
+                    False: "eval_fw_nomerge"}[merge]
     elif args.semantic:
-        out_stem = "eval_semmerge" if merge else "eval_sem"
+        out_stem = {"after": "eval_semlatemerge", True: "eval_semmerge",
+                    False: "eval_sem"}[merge]
+    elif merge == "after":
+        out_stem = "eval_latemerge"
     elif not merge:
         out_stem = "eval_nomerge"
     elif args.limit:
